@@ -1,0 +1,297 @@
+/// A server and three clients over a simulated network that delays, loses, repeats and reorders
+/// packets and breaks connections at any point, compared with what should arrive.
+namespace eventemitter.shared
+
+priv const PEOPLE: u64 = 3
+
+priv struct Flying { due: u64, up: bool, who: u64, link: Link, bytes: Vec<u8> }
+
+/// What should have arrived at one side of a session, and what has.
+priv struct Expect {
+    sent: Vec<u64> = [],
+    got: Vec<u64> = [],
+    /// The newest state seen for each key, and the loose events seen.
+    state: [u64; 4] = [0, 0, 0, 0],
+    loose: Vec<u64> = [],
+}
+
+priv struct Net {
+    limits: Limits,
+    /// Out of 100 packets: how many get lost and how many come twice.
+    loss: u64,
+    twice: u64,
+    delay: u64,
+    server: Server<Do, Down>,
+    clients: Vec<Client<Do, Down>>,
+    links: Vec<Option<Link>>,
+    /// Who is who, as the server learned it.
+    peers: Vec<Option<Peer>>,
+    flying: Vec<Flying> = [],
+    now: u64 = 1,
+    count: u64 = 0,
+    to_server: Vec<Expect> = [],
+    to_client: Vec<Expect> = [],
+    lost_sessions: u64 = 0,
+    wrong: str = "",
+}
+
+priv fn net(limits: Limits, loss: u64, twice: u64, delay: u64) -> Net {
+    let key = secret()
+    let n = Net { limits, loss, twice, delay, server: Server.new(limits, key[..]), clients: [], links: [], peers: [] }
+    for _ in 0..PEOPLE {
+        n.clients.push(Client.new(limits))
+        n.links.push(.None)
+        n.peers.push(.None)
+        n.to_server.push(Expect {})
+        n.to_client.push(Expect {})
+    }
+    n
+}
+
+/// Puts a packet on its way.
+priv fn Net.fly(mut n: Net, mut t: std.Tape, up: bool, who: u64, link: Link, bytes: Vec<u8>) {
+    let copies: u64 = 1
+    if bytes.len() > n.limits.packet.to_u64() { n.fail_with("a packet that is too long") }
+    if n.limits.unreliable {
+        if t.pick(100) < n.loss { return }
+        if t.pick(100) < n.twice { copies = 2 }
+    }
+    for _ in 0..copies {
+        n.flying.push(Flying { due: n.now + t.pick(n.delay + 1), up, who, link, bytes: bytes.clone() })
+    }
+}
+
+/// Lets both sides send, and delivers what is due.
+priv fn Net.step(mut n: Net, mut t: std.Tape) {
+    let packet: Vec<u8> = []
+    n.server.tick(n.now)
+    for i in 0..PEOPLE {
+        if n.links[i] is .Some(link) {
+            if !n.clients[i].tick(n.now) { n.cut(i); continue }
+            while n.clients[i].write(n.now, mut packet) == .Send { n.fly(mut t, true, i, link, packet) }
+        }
+    }
+    while n.server.ready() is .Some(link) {
+        let who = n.links.find_index({ l => l == .Some(link) })
+        while n.server.write(link, n.now, mut packet) == .Send {
+            if who is .Some(i) { n.fly(mut t, false, i, link, packet) }
+        }
+    }
+    // Without `unreliable`, the packets of one direction keep their order.
+    let k: u64 = 0
+    while k < n.flying.len() {
+        if n.flying[k].due > n.now {
+            if n.limits.unreliable { k += 1; continue }
+            break
+        }
+        let f = n.flying.remove(k) ?? Flying { due: 0, up: true, who: 0, link: Link { at: 0, turn: 0 }, bytes: [] }
+        if f.up {
+            n.server.receive(f.link, f.bytes.view_of(), n.now)
+        } else if n.links[f.who] == .Some(f.link) {
+            if !n.clients[f.who].receive(f.bytes.view_of(), n.now) { n.cut(f.who) }
+        }
+        n.listen()
+    }
+    n.listen()
+}
+
+/// The connection of a client breaks, with all that is on its way.
+priv fn Net.cut(mut n: Net, i: u64) {
+    let .Some(link) = n.links[i] else { return }
+    n.links[i] = .None
+    n.clients[i].close(n.now)
+    n.server.close(link, n.now)
+    if !n.limits.unreliable { n.flying.retain { f => f.link != link } }
+}
+
+priv fn Net.connect(mut n: Net, i: u64) {
+    if n.links[i] is .Some(_) { return }
+    n.links[i] = n.server.open(n.now)
+    n.clients[i].open(n.now)
+}
+
+priv fn Net.fail_with(mut n: Net, what: str) { if n.wrong.is_empty() { n.wrong = what.clone() } }
+
+/// Takes what arrived on both sides.
+priv fn Net.listen(mut n: Net) {
+    while n.server.next() is .Some(got) {
+        match got {
+            .Event { from, event: .Add { a, b }, .. } => {
+                if n.peers[b] is .None { n.peers[b] = .Some(from) }
+                if n.peers[b] != .Some(from) { n.fail_with("another sender") }
+                n.to_server[b].got.push(a)
+            },
+            .Event { event: .Go { x }, .. } => {
+                let who = (x % 3).to_u64()
+                if x.to_u64() <= n.to_server[who].state[0] { n.fail_with("an old state at the server") }
+                n.to_server[who].state[0] = x.to_u64()
+            },
+            .Event { event: .Ping(x), .. } => {
+                let who = (x % 3).to_u64()
+                if n.to_server[who].loose.contains(x.to_u64()) { n.fail_with("a loose event twice at the server") }
+                n.to_server[who].loose.push(x.to_u64())
+            },
+            .Left { peer, .. } => {
+                n.lost_sessions += 1
+                for i in 0..PEOPLE { if n.peers[i] == .Some(peer) { n.peers[i] = .None } }
+            },
+            _ => (),
+        }
+    }
+    for i in 0..PEOPLE {
+        while n.clients[i].next() is .Some(got) {
+            match got {
+                .Event { event: .Sum(x), .. } => n.to_client[i].got.push(x),
+                .Event { event: .At { who, x }, .. } => {
+                    let k = who.to_u64()
+                    if x.to_u64() <= n.to_client[i].state[k] { n.fail_with("an old state at a client") }
+                    n.to_client[i].state[k] = x.to_u64()
+                },
+                .Event { event: .Bang(x), .. } => {
+                    if n.to_client[i].loose.contains(x.to_u64()) { n.fail_with("a loose event twice at a client") }
+                    n.to_client[i].loose.push(x.to_u64())
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+/// One random thing.
+priv fn Net.act(mut n: Net, mut t: std.Tape) {
+    let i = t.pick(PEOPLE)
+    n.count += 1
+    match t.pick(12) {
+        0 | 1 | 2 => if n.clients[i].send(.Add { a: n.count, b: i }) is .Some(_) { n.to_server[i].sent.push(n.count) },
+        3 => { let _ = n.clients[i].send(.Go { x: (n.count * 3 + i).to_i32() }) },
+        4 => { let _ = n.clients[i].send(.Ping((n.count * 3 + i).to_u32())) },
+        5 | 6 => {
+            n.server.send(.All, .Sum(n.count))
+            for k in 0..PEOPLE { if n.peers[k] is .Some(_) { n.to_client[k].sent.push(n.count) } }
+        },
+        7 => if n.peers[i] is .Some(peer) {
+            n.server.send(.AllBut(peer), .Sum(n.count))
+            for k in 0..PEOPLE { if k != i && n.peers[k] is .Some(_) { n.to_client[k].sent.push(n.count) } }
+        },
+        8 | 9 => { let _ = n.server.send(.All, .At { who: t.pick(4).to_u32(), x: n.count.to_i32() }) },
+        10 => { let _ = n.server.send(.All, .Bang(n.count.to_u32())) },
+        _ => if t.pick(4) == 0 { n.cut(i) } else { n.connect(i) },
+    }
+}
+
+/// Everybody connects and says who they are, so that the test knows all peers.
+priv fn Net.meet(mut n: Net, mut t: std.Tape) {
+    for i in 0..PEOPLE {
+        n.connect(i)
+        n.count += 1
+        if n.clients[i].send(.Add { a: n.count, b: i }) is .Some(_) { n.to_server[i].sent.push(n.count) }
+    }
+    while n.peers.contains(.None) && n.now < 100_000 { n.now += 20; n.step(mut t) }
+}
+
+/// The network heals, and everything has time to arrive.
+priv fn Net.heal(mut n: Net, mut t: std.Tape) {
+    n.loss = 0
+    n.twice = 0
+    for _ in 0u64..200 {
+        n.now += 50
+        for i in 0..PEOPLE { n.connect(i) }
+        n.step(mut t)
+    }
+}
+
+/// `true` when both lists are the same, or `part` has gaps but the same order.
+priv fn in_order(part: Vec<u64>, all: Vec<u64>) -> bool {
+    let k: u64 = 0
+    for x in part {
+        while k < all.len() && all[k] != x { k += 1 }
+        if k == all.len() { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn run_net(mut t: std.Tape, limits: Limits) -> bool {
+    let n = net(limits, t.pick(40), t.pick(30), t.pick(200))
+    n.meet(mut t)
+    for _ in 0..t.pick(60) {
+        for _ in 0..t.pick(6) { n.act(mut t) }
+        n.now += t.pick(120)
+        n.step(mut t)
+    }
+    n.heal(mut t)
+    if !n.wrong.is_empty() || n.lost_sessions > 0 { return false }
+    for i in 0..PEOPLE {
+        if n.to_server[i].sent != n.to_server[i].got || n.to_client[i].sent != n.to_client[i].got { return false }
+        if n.clients[i].unconfirmed() != 0 || !n.clients[i].is_open() { return false }
+    }
+    // Nothing is held any longer than it is needed.
+    n.server.load().events == 0
+}
+
+test "network: over a connection that breaks, all sure events arrive once and in order" {
+    verify.property(seed: 11, trials: 150) { mut t => run_net(mut t, Limits { packet: 256 }) }
+}
+
+test "network: over one that also loses, repeats and reorders packets" {
+    verify.property(seed: 12, trials: 150) { mut t => run_net(mut t, Limits { unreliable: true, packet: 256 }) }
+}
+
+test "network: sessions that end lose events but never repeat or reorder them" {
+    verify.property(seed: 13, trials: 150) { mut t =>
+        let limits = Limits { unreliable: t.pick(2) == 0, keep: 300, silence: 400, waiting: 20, loose: 5, resend: 60 }
+        let n = net(limits, t.pick(60), t.pick(30), t.pick(200))
+        n.meet(mut t)
+        for _ in 0..t.pick(80) {
+            for _ in 0..t.pick(6) { n.act(mut t) }
+            n.now += t.pick(200)
+            n.step(mut t)
+        }
+        n.heal(mut t)
+        let good = n.wrong.is_empty() && n.server.load().events == 0
+        for i in 0..PEOPLE {
+            good = good && in_order(n.to_server[i].got, n.to_server[i].sent)
+            for k in 1..std.num.max(n.to_client[i].got.len(), 1) {
+                good = good && n.to_client[i].got[k - 1] < n.to_client[i].got[k]
+            }
+        }
+        good
+    }
+}
+
+test "network: random bytes and changed packets never do harm" {
+    verify.property(seed: 14, trials: 1500) { mut t =>
+        let w = world(1, Limits { unreliable: t.pick(2) == 0 })
+        let packet: Vec<u8> = []
+        w.clients[0].send(.Say { text: "hello" })
+        w.clients[0].send(.Add { a: 300, b: 70_000 })
+        w.clients[0].send(.Go { x: -5 })
+        w.clients[0].ask(.IAm, 1, 1)
+        w.clients[0].write(w.now, mut packet)
+        for _ in 0..t.pick(4) + 1 {
+            match t.pick(4) {
+                0 => if !packet.is_empty() { let at = t.pick(packet.len()); packet[at] = t.pick(256).to_u8() },
+                1 => packet.truncate(t.pick(packet.len() + 1)),
+                2 => for _ in 0..t.pick(20) { packet.push(t.pick(256).to_u8()) },
+                _ => if !packet.is_empty() { let at = t.pick(packet.len()); packet[at] = packet[at] ^ (1u8 << t.pick(8).to_u8()) },
+            }
+        }
+        if t.pick(8) == 0 {
+            packet.clear()
+            for _ in 0..t.pick(60) { packet.push(t.pick(256).to_u8()) }
+        }
+        let before = std.perf.heap_allocs()
+        // To a client, to a server, and as the first packet of a connection.
+        w.server.receive(w.links[0], packet.view_of(), w.now)
+        w.clients[0].receive(packet.view_of(), w.now)
+        let link = w.server.open(w.now) ?? Link { at: 0, turn: 0 }
+        w.server.receive(link, packet.view_of(), w.now)
+        let cheap = std.perf.heap_allocs() - before < 100
+        w.now += 100_000
+        w.server.tick(w.now)
+        w.now += 100_000
+        w.server.tick(w.now)
+        while w.server.ready() is .Some(l) { while w.server.write(l, w.now, mut packet) == .Send {} }
+        cheap && w.server.len() == 0 && w.server.load().events == 0 && w.server.load().links == 0
+    }
+}

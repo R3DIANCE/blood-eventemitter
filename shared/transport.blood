@@ -1,0 +1,103 @@
+/// Help for connections: packets in a stream of bytes, a connection in memory, and when to try
+/// again.
+namespace eventemitter.shared
+
+/// Finds packets in a stream of bytes, such as TCP. In front of each stands its length in 4 bytes.
+/// A connection that keeps packets apart, such as a WebSocket or UDP, does not need it.
+pub struct Stream {
+    priv held: Vec<u8>,
+    priv at: u64,
+    priv most: u64,
+}
+
+/// `packet` is the number from [[Limits]].
+pub fn Stream.new(packet: u32) -> Stream { Stream { held: [], at: 0, most: packet.to_u64() } }
+
+/// Adds bytes that arrived. Take all packets out before the next ones: it holds no more than one
+/// that is not complete.
+pub fn Stream.push(mut s: Stream, bytes: [u8]) {
+    if s.at > 0 {
+        let left = s.held.len() - s.at
+        s.held.copy_within(0, s.at, left)
+        s.held.truncate(left)
+        s.at = 0
+    }
+    append(mut s.held, bytes)
+}
+
+/// The next complete packet, `.None` when more bytes are needed. It fails for a packet that is
+/// longer than allowed: close the connection.
+pub fn Stream.next(mut s: Stream) -> Option<[u8]> from { s } fails { Malformed } {
+    let left = s.held.len() - s.at
+    if left < 4 { return .None }
+    let n = std.bytes.load_u32_le(s.held.view_of(), s.at).to_u64()
+    if n > s.most { fail Malformed { at: s.at } }
+    if left - 4 < n { return .None }
+    let from = s.at + 4
+    s.at = from + n
+    .Some(s.held.view_of()[from..from + n])
+}
+
+/// Adds a packet to the bytes that go into a stream.
+pub fn put_in_stream(packet: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_le(packet.len().to_u32())
+    out.push_bytes(packet)
+}
+
+/// Carries packets both ways in memory until neither side has more to say: a connection for tests,
+/// or for a server in the same program. Returns `false` when the connection is over. Call `open`
+/// on both sides first.
+pub fn carry<Up: Contract + bind.Pack, Down: Contract + bind.Pack>(mut server: Server<Up, Down>, link: Link, mut client: Client<Up, Down>, now: u64) -> bool {
+    let packet: Vec<u8> = []
+    loop {
+        let quiet = true
+        while client.write(now, mut packet) == .Send {
+            quiet = false
+            let _ = server.receive(link, packet.view_of(), now)
+        }
+        while true {
+            match server.write(link, now, mut packet) {
+                .Send => {
+                    quiet = false
+                    let _ = client.receive(packet.view_of(), now)
+                },
+                .Wait => break,
+                .Close => {
+                    client.close(now)
+                    return false
+                },
+            }
+        }
+        if client.is_over() {
+            server.close(link, now)
+            return false
+        }
+        if quiet { return true }
+    }
+}
+
+/// How long to wait before the next try to connect: twice as long each time, up to a limit, and
+/// somewhat different for each client, so that not all of them return at once.
+@derive(Copy)
+pub struct Backoff {
+    priv first: u32,
+    priv most: u32,
+    priv tries: u32,
+    priv state: u64,
+}
+
+/// From `first` to `most` milliseconds. `seed` should differ from client to client.
+pub fn Backoff.new(first: u32, most: u32, seed: u64) -> Backoff { Backoff { first, most, tries: 0, state: seed } }
+
+/// The milliseconds to wait now: between half and all of the time for this try.
+@overflow(wrap)
+pub fn Backoff.next(mut b: Backoff) -> u32 {
+    let full = std.num.min(b.first.to_u64() << std.num.min(b.tries, 31).to_u64(), b.most.to_u64())
+    b.tries = b.tries.saturating_add(1)
+    b.state = b.state * 6364136223846793005 + 1442695040888963407
+    let part = (b.state >> 33) % (full / 2 + 1)
+    (full - part).to_u32()
+}
+
+/// Starts again at the first wait. Call it when a session was opened.
+pub fn Backoff.reset(mut b: Backoff) { b.tries = 0 }

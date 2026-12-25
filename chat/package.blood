@@ -1,0 +1,9 @@
+/// A chat over TCP: a server and clients as separate programs. An example for
+/// `eventemitter.shared`, and a test of it over real connections.
+Package {
+    name: "chat"
+    version: "0.2.0"
+    caps: [.Net, .Clock, .Stdio, .Random, .Env]
+    entry: "chat.main"
+    deps: [Dep { name: "eventemitter.shared" }]
+}

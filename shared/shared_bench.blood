@@ -1,0 +1,156 @@
+/// Benchmarks.
+namespace eventemitter.shared
+
+@derive(bind.Pack, Contract, Copy)
+priv enum Move {
+    Step { who: u32, x: f32, y: f32 },
+    @Contract(delivery: .Latest)
+    At { @Contract(key: true) who: u32, x: f32, y: f32 },
+}
+
+priv const STEP: Move = Move.Step { who: 700, x: 1.5, y: 2.5 }
+
+/// Packs an event into a buffer that is used again.
+pub fn bench_pack(mut b: std.perf.Bencher) -> u64 {
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    while b.step() {
+        out.clear()
+        bind.Pack.pack(Move.Step { who: n.to_u32() & 1023, x: 1.5, y: 2.5 }, mut out.items)
+        n += out.len()
+    }
+    n
+}
+
+/// The same with a new buffer for each event, as `blood_core.packed` does.
+pub fn bench_pack_core(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n += blood_core.packed(Move.Step { who: n.to_u32() & 1023, x: 1.5, y: 2.5 }).len() }
+    n
+}
+
+pub fn bench_unpack(mut b: std.perf.Bencher) -> u64 {
+    let bytes = blood_core.packed(STEP)
+    let n: u64 = 0
+    while b.step() {
+        let r = reader_for(0, bytes.len())
+        let e = try { let e: Move = bind.Pack.unpack(bytes.view_of(), mut r)?; e } catch { Malformed { .. } => STEP }
+        n += Contract.key(e) + r.at
+    }
+    n
+}
+
+priv struct Hall {
+    server: Server<Move, Move>,
+    links: Vec<Link>,
+    peers: Vec<Peer>,
+    client: Client<Move, Move>,
+}
+
+/// A server with `n` clients. Only the first is a real one, the others just said hello.
+priv fn hall(n: u64) -> Hall {
+    let limits = Limits { waiting: 100_000, waiting_bytes: 100_000_000, clients: 20_000, events_per_second: 4_000_000_000, bytes_per_second: 4_000_000_000 }
+    let h = Hall { server: Server.new(limits, [1]), links: [], peers: [], client: Client.new(limits) }
+    let hello: Vec<u8> = []
+    put_packet(mut hello, HELLO, Hello { contract: fingerprint<Move, Move>(), pass: .None, have: 0 })
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let link = h.server.open(1) ?? Link { at: 0, turn: 0 }
+        h.links.push(link)
+        if i == 0 {
+            h.client.open(1)
+            carry(mut h.server, link, mut h.client, 1)
+        } else {
+            h.server.receive(link, hello.view_of(), 1)
+            while h.server.write(link, 1, mut out) == .Send {}
+        }
+        while h.server.next() is .Some(got) { if got is .Opened { peer, .. } { h.peers.push(peer) } }
+    }
+    while h.server.ready() is .Some(_) {}
+    assert h.server.len() == n
+    h
+}
+
+/// Sends one event to `n` clients, writes a packet for each, and gets their confirmations.
+priv fn broadcast(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let h = hall(n)
+    let out: Vec<u8> = []
+    let ack: Vec<u8> = []
+    let bytes: u64 = 0
+    let sent: u64 = 0
+    while b.step() {
+        assert h.server.send(.All, STEP) == n
+        while h.server.ready() is .Some(link) {
+            while h.server.write(link, 1, mut out) == .Send { bytes += out.len() }
+        }
+        sent += 1
+        ack.clear()
+        ack.push(DATA)
+        bind.Pack.pack(sent, mut ack.items)
+        for i in 0..n { h.server.receive(h.links[i], ack.view_of(), 1) }
+    }
+    assert h.server.len() == n && h.server.load().events == 0
+    bytes
+}
+
+pub fn bench_broadcast_00001(mut b: std.perf.Bencher) -> u64 { broadcast(mut b, 1) }
+pub fn bench_broadcast_00100(mut b: std.perf.Bencher) -> u64 { broadcast(mut b, 100) }
+pub fn bench_broadcast_10000(mut b: std.perf.Bencher) -> u64 { broadcast(mut b, 10_000) }
+
+/// By hand: packs the event for each client into a buffer of its own, without numbers,
+/// confirmations or anything to send again.
+priv fn broadcast_by_hand(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let outs: Vec<Vec<u8>> = []
+    for _ in 0..n { outs.push([]) }
+    let bytes: u64 = 0
+    while b.step() {
+        for i in 0..n {
+            outs[i].clear()
+            outs[i].items.push_le(10, 4)
+            bind.Pack.pack(STEP, mut outs[i].items)
+        }
+        for i in 0..n { bytes += outs[i].len() }
+    }
+    bytes
+}
+
+pub fn bench_broadcast_00001_by_hand(mut b: std.perf.Bencher) -> u64 { broadcast_by_hand(mut b, 1) }
+pub fn bench_broadcast_00100_by_hand(mut b: std.perf.Bencher) -> u64 { broadcast_by_hand(mut b, 100) }
+pub fn bench_broadcast_10000_by_hand(mut b: std.perf.Bencher) -> u64 { broadcast_by_hand(mut b, 10_000) }
+
+/// 100 events for one room of 100 clients among 10,000, one packet for each client.
+pub fn bench_room_100_events(mut b: std.perf.Bencher) -> u64 {
+    let h = hall(10_000)
+    for i in 0u64..100 { h.server.join(h.peers[i * 97], 5) }
+    let out: Vec<u8> = []
+    let bytes: u64 = 0
+    while b.step() {
+        for who in 0u32..100 { h.server.send(.Room(5), .At { who, x: 1.5, y: 2.5 }) }
+        while h.server.ready() is .Some(link) {
+            while h.server.write(link, 1, mut out) == .Send { bytes += out.len() }
+        }
+    }
+    bytes
+}
+
+/// 100 events from a client to the server, there and taken out, with their confirmation.
+pub fn bench_client_to_server_100(mut b: std.perf.Bencher) -> u64 {
+    let h = hall(1)
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    while b.step() {
+        for _ in 0u64..100 { h.client.send(STEP) }
+        while h.client.write(1, mut out) == .Send { h.server.receive(h.links[0], out.view_of(), 1) }
+        while h.server.next() is .Some(got) { if got is .Event { event, .. } { n += 1 + Contract.key(event) } }
+        while h.server.write(h.links[0], 1, mut out) == .Send { h.client.receive(out.view_of(), 1) }
+    }
+    assert h.client.unconfirmed() == 0
+    n
+}
+
+/// The work for time passing, with 10,000 clients and nothing to do.
+pub fn bench_tick_10000(mut b: std.perf.Bencher) -> u64 {
+    let h = hall(10_000)
+    while b.step() { h.server.tick(1) }
+    h.server.len()
+}

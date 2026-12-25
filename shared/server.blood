@@ -1,0 +1,650 @@
+/// `Server`: many clients, each at the end of a connection that you own.
+namespace eventemitter.shared
+
+/// One connection of a [[Server]]. A client that reconnects comes with a new one.
+@derive(Copy, Eq, Hash, Show)
+pub struct Link {
+    priv at: u32,
+    priv turn: u32,
+}
+
+@derive(Copy)
+priv enum LinkState {
+    Free,
+    /// It has not said hello.
+    New,
+    /// It belongs to the client in `seat`, which has yet to hear that it is welcome or has not.
+    Bound { seat: u32, greet: bool, resumed: bool },
+    /// It gets this last packet and is then closed.
+    Last { kind: u8, why: Why },
+}
+
+@derive(Copy)
+priv struct LinkRow {
+    turn: u32,
+    /// Whether it is in `ready`.
+    listed: bool,
+    state: LinkState,
+    since: u64,
+}
+
+priv struct Seat {
+    turn: u32,
+    taken: bool,
+    level: u8,
+    /// The connection, `NONE` while the client is away.
+    link: u32,
+    away_since: u64,
+    pass: Pass,
+    rooms: Vec<u64>,
+    lane: Lane,
+}
+
+/// Whom an event goes to.
+@derive(Copy)
+pub enum To {
+    One(Peer),
+    All,
+    AllBut(Peer),
+    Room(u64),
+    RoomBut { room: u64, but: Peer },
+}
+
+/// The server's side of a contract: it sends `Down` and receives `Up`.
+///
+/// It owns no connection and reads no clock. Your loop tells it what happened and asks it what to
+/// do, always with the time in milliseconds:
+///
+/// - `open` for a new connection, `receive` for a packet from it, `close` when it broke;
+/// - `tick` now and then, for all that depends on time;
+/// - `ready` for the connections with something to send, and `write` for their packets;
+/// - `next` for the events and what else happened.
+pub struct Server<Up, Down> {
+    priv limits: Limits,
+    priv contract: blood_core.ContentDigest,
+    priv secret: Vec<u8>,
+    priv passes: u64,
+    priv store: Store,
+    priv seats: Vec<Seat>,
+    priv free_seats: Vec<u32>,
+    priv taken: u64,
+    priv links: Vec<LinkRow>,
+    priv free_links: Vec<u32>,
+    priv ready: Vec<u32>,
+    priv rooms: Map<u64, Vec<u32>>,
+    priv inbox: std.VecDeque<Arrived<Up>>,
+    /// Clients whose session has to end after the current broadcast.
+    priv doomed: Vec<u32>,
+    priv denied: u64,
+    priv dropped: u64,
+    priv down: Option<Down>,
+}
+
+/// A server without clients.
+///
+/// `secret` makes the passes that clients come back with. Give it 32 random bytes, for example from
+/// `std.sys.Random`, and new ones each time the program starts.
+pub fn Server.new<Up: Contract, Down: Contract>(limits: Limits, secret: [u8]) -> Server<Up, Down> {
+    let limits = sane(limits)
+    Server {
+        limits,
+        contract: fingerprint<Up, Down>(),
+        secret: secret.to_vec(),
+        passes: 0,
+        store: store_new(),
+        seats: [],
+        free_seats: [],
+        taken: 0,
+        links: [],
+        free_links: [],
+        ready: [],
+        rooms: Map.new(),
+        inbox: std.VecDeque.new(),
+        doomed: [],
+        denied: 0,
+        dropped: 0,
+        down: .None,
+    }
+}
+
+/// A connection was accepted. `.None` when there are twice as many as clients are allowed.
+pub fn Server.open<Up, Down>(mut s: Server<Up, Down>, now: u64) -> Option<Link> {
+    let at = match s.free_links.try_pop() {
+        .Some(at) => at,
+        .None => {
+            if s.links.len() >= s.limits.clients.to_u64() * 2 + 16 { return .None }
+            s.links.push(LinkRow { turn: 0, listed: false, state: .Free, since: 0 })
+            (s.links.len() - 1).to_u32()
+        },
+    }
+    let i = at.to_u64()
+    s.links[i].turn = s.links[i].turn.wrapping_add(1)
+    s.links[i].state = .New
+    s.links[i].since = now
+    .Some(Link { at, turn: s.links[i].turn })
+}
+
+priv fn Server.knows<Up, Down>(s: Server<Up, Down>, link: Link) -> bool {
+    let i = link.at.to_u64()
+    i < s.links.len() && s.links[i].turn == link.turn && !(s.links[i].state is .Free)
+}
+
+/// The connection broke, or you closed it. Its client may come back with another.
+pub fn Server.close<Up, Down>(mut s: Server<Up, Down>, link: Link, now: u64) {
+    if !s.knows(link) { return }
+    if s.links[link.at.to_u64()].state is .Bound { seat, .. } { s.lose(seat, now) }
+    s.release(link.at)
+}
+
+/// Makes the row of a connection free for another.
+priv fn Server.release<Up, Down>(mut s: Server<Up, Down>, at: u32) {
+    let i = at.to_u64()
+    s.links[i].state = .Free
+    // While it is listed, `ready` still names it.
+    if !s.links[i].listed { s.free_links.push(at) }
+}
+
+/// A client's connection is gone, and its session waits for another.
+priv fn Server.lose<Up, Down>(mut s: Server<Up, Down>, seat: u32, now: u64) {
+    let i = seat.to_u64()
+    s.seats[i].link = NONE
+    s.seats[i].away_since = now
+    s.inbox.push_back(Arrived { level: 0, got: .Away { peer: Peer { seat, turn: s.seats[i].turn } } })
+}
+
+/// Puts a connection on the list of those with something to send.
+@inline
+priv fn Server.list<Up, Down>(mut s: Server<Up, Down>, at: u32) {
+    let i = at.to_u64()
+    if s.links[i].listed { return }
+    s.links[i].listed = true
+    s.ready.push(at)
+}
+
+/// A packet arrived. Returns `false` for a connection that is over: close it.
+pub fn Server.receive<Up: Contract + bind.Pack, Down>(mut s: Server<Up, Down>, link: Link, bytes: [u8], now: u64) -> bool {
+    if !s.knows(link) { return false }
+    let i = link.at.to_u64()
+    match s.links[i].state {
+        .New => {
+            if bytes.len() >= 2 && bytes[0] == HELLO {
+                s.greet(link.at, bytes, now)
+            } else if !s.limits.unreliable {
+                // It may have been on its way since an earlier session if packets can be late.
+                s.refuse(link.at, .Malformed)
+            }
+            true
+        },
+        .Bound { seat, .. } => {
+            s.take(link.at, seat, bytes, now)
+            true
+        },
+        _ => true,
+    }
+}
+
+/// Ends a connection with one last packet.
+priv fn Server.refuse<Up, Down>(mut s: Server<Up, Down>, at: u32, why: Why) {
+    s.links[at.to_u64()].state = .Last { kind: REFUSED, why }
+    s.list(at)
+}
+
+/// Reads a hello, and gives the connection to a client that comes back or to a new one.
+priv fn Server.greet<Up, Down>(mut s: Server<Up, Down>, at: u32, bytes: [u8], now: u64) {
+    if bytes[1] != VERSION {
+        s.refuse(at, .OtherVersion)
+        return
+    }
+    let .Some(hello) = body_of<Hello>(bytes) else {
+        s.refuse(at, .Malformed)
+        return
+    }
+    if hello.contract != s.contract {
+        s.refuse(at, .OtherContract)
+        return
+    }
+    if hello.pass is .Some(pass) {
+        let i = pass.seat.to_u64()
+        if i < s.seats.len() && s.seats[i].taken && s.seats[i].pass == pass &&
+            lane_confirm(mut s.seats[i].lane, mut s.store, hello.have, now, s.limits) {
+            // The server may not have noticed that the last connection broke.
+            if s.seats[i].link != NONE {
+                let old = s.seats[i].link
+                s.links[old.to_u64()].state = .Last { kind: BYE, why: .Ended }
+                s.list(old)
+                s.lose(pass.seat, now)
+            }
+            lane_rewind(mut s.seats[i].lane)
+            s.bind(at, pass.seat, true, now)
+            return
+        }
+    }
+    let .Some(seat) = s.sit(now) else {
+        s.refuse(at, .Full)
+        return
+    }
+    s.bind(at, seat, false, now)
+}
+
+priv fn Server.bind<Up, Down>(mut s: Server<Up, Down>, at: u32, seat: u32, resumed: bool, now: u64) {
+    let i = seat.to_u64()
+    s.seats[i].link = at
+    s.seats[i].lane.heard = now
+    s.seats[i].lane.spoke = now
+    s.links[at.to_u64()].state = .Bound { seat, greet: true, resumed }
+    s.list(at)
+    s.inbox.push_back(Arrived { level: 0, got: .Opened { peer: Peer { seat, turn: s.seats[i].turn }, resumed, lost: 0 } })
+}
+
+/// A place for a new client.
+priv fn Server.sit<Up, Down>(mut s: Server<Up, Down>, now: u64) -> Option<u32> {
+    if s.taken >= s.limits.clients.to_u64() { return .None }
+    let seat = match s.free_seats.try_pop() {
+        .Some(seat) => seat,
+        .None => {
+            s.seats.push(Seat {
+                turn: 0, taken: false, level: 0, link: NONE, away_since: 0, pass: Pass { seat: 0, turn: 0, a: 0, b: 0 },
+                rooms: [], lane: lane_new(s.limits, now),
+            })
+            (s.seats.len() - 1).to_u32()
+        },
+    }
+    let i = seat.to_u64()
+    // 0 is for the server.
+    let turn = std.num.max(s.seats[i].turn.wrapping_add(1), 1)
+    s.passes += 1
+    let made = blood_core.digest("eventemitter.shared pass 1", blood_core.packed((s.secret.clone(), s.passes, now)))
+    s.seats[i].turn = turn
+    s.seats[i].taken = true
+    s.seats[i].level = 0
+    s.seats[i].pass = Pass { seat, turn, a: made.a, b: made.b }
+    s.seats[i].lane = lane_new(s.limits, now)
+    s.taken += 1
+    .Some(seat)
+}
+
+/// A packet from a client.
+priv fn Server.take<Up: Contract + bind.Pack, Down>(mut s: Server<Up, Down>, at: u32, seat: u32, bytes: [u8], now: u64) {
+    let i = seat.to_u64()
+    if bytes.len() == 0 || bytes.len() > s.limits.packet.to_u64() {
+        s.finish(seat, .Malformed)
+        return
+    }
+    s.seats[i].lane.heard = now
+    if !lane_afford(mut s.seats[i].lane, bytes.len(), now, s.limits) {
+        s.finish(seat, .TooMuch)
+        return
+    }
+    if bytes[0] == HELLO {
+        // It has not heard the welcome yet, or this one was late.
+        if s.links[at.to_u64()].state is .Bound { resumed, .. } {
+            s.links[at.to_u64()].state = .Bound { seat, greet: true, resumed }
+            s.list(at)
+        }
+        return
+    }
+    if bytes[0] == BYE {
+        s.leave_seat(seat, .Ended)
+        s.release(at)
+        return
+    }
+    let from = Peer { seat, turn: s.seats[i].turn }
+    let took = lane_take(mut s.seats[i].lane, mut s.store, bytes, now, s.limits, from, true, mut s.inbox)
+    if took is .Bad(why) { s.finish(seat, why) }
+}
+
+/// Ends a session and tells the client why.
+priv fn Server.finish<Up, Down>(mut s: Server<Up, Down>, seat: u32, why: Why) {
+    let link = s.seats[seat.to_u64()].link
+    if link != NONE {
+        s.links[link.to_u64()].state = .Last { kind: BYE, why }
+        s.list(link)
+    }
+    s.leave_seat(seat, why)
+}
+
+/// Frees the place of a client. Its connection is not touched.
+priv fn Server.leave_seat<Up, Down>(mut s: Server<Up, Down>, seat: u32, why: Why) {
+    let i = seat.to_u64()
+    let peer = Peer { seat, turn: s.seats[i].turn }
+    lane_expire_asks(mut s.seats[i].lane, std.u64.MAX, peer, mut s.inbox)
+    let _ = lane_empty(mut s.seats[i].lane, mut s.store)
+    while s.seats[i].rooms.try_pop() is .Some(room) { s.drop_from_room(seat, room) }
+    s.seats[i].taken = false
+    s.seats[i].link = NONE
+    // Gives its memory back.
+    s.seats[i].lane = lane_new(s.limits, 0)
+    s.taken -= 1
+    s.free_seats.push(seat)
+    s.inbox.push_back(Arrived { level: 0, got: .Left { peer, why } })
+}
+
+/// The place of a client whose session is not over.
+@inline
+priv fn Server.find<Up, Down>(s: Server<Up, Down>, peer: Peer) -> Option<u64> {
+    let i = peer.seat.to_u64()
+    if i < s.seats.len() && s.seats[i].taken && s.seats[i].turn == peer.turn { .Some(i) } else { .None }
+}
+
+/// Whether the session of a client goes on, also while it is away.
+pub fn Server.has<Up, Down>(s: Server<Up, Down>, peer: Peer) -> bool { s.find(peer) is .Some(_) }
+
+/// The number of clients, with those that are away.
+pub fn Server.len<Up, Down>(s: Server<Up, Down>) -> u64 { s.taken }
+
+/// Ends the session of a client.
+pub fn Server.kick<Up, Down>(mut s: Server<Up, Down>, peer: Peer) -> bool {
+    if s.find(peer) is .None { return false }
+    s.finish(peer.seat, .Ended)
+    true
+}
+
+/// Sets what a client may send: events up to this level in the contract. A new client has level 0.
+/// What is above it never comes out of [[Server.next]] and is counted in [[Load]] `denied`.
+///
+/// It holds for the next event that `next` returns. So when a client signs in and sends more at once,
+/// set its level before you call `next` again.
+pub fn Server.set_level<Up, Down>(mut s: Server<Up, Down>, peer: Peer, level: u8) -> bool {
+    let .Some(i) = s.find(peer) else { return false }
+    s.seats[i].level = level
+    true
+}
+
+/// Sends an event and returns how many clients it goes to. It is packed once for all of them.
+///
+/// 0 for an event that does not fit into a packet. A client that has too much unconfirmed is not
+/// counted, and its session ends.
+pub fn Server.send<Up, Down: Contract + bind.Pack>(mut s: Server<Up, Down>, to: To, event: Down) -> u64 {
+    let .Some((slot, latest)) = s.prepare(event) else { return 0 }
+    let bytes = s.store.slots[slot.to_u64()].bytes.len()
+    let refs: u32 = 0
+    match to {
+        .One(peer) => if s.find(peer) is .Some(i) { s.queue(i, slot, bytes, latest, mut refs) },
+        .All => for i in 0..s.seats.len() { s.queue(i, slot, bytes, latest, mut refs) },
+        .AllBut(but) => {
+            let not = s.find(but) ?? std.u64.MAX
+            for i in 0..s.seats.len() { if i != not { s.queue(i, slot, bytes, latest, mut refs) } }
+        },
+        .Room(room) => s.queue_room(room, std.u64.MAX, slot, bytes, latest, mut refs),
+        .RoomBut { room, but } => s.queue_room(room, s.find(but) ?? std.u64.MAX, slot, bytes, latest, mut refs),
+    }
+    s.settle(slot, refs)
+}
+
+/// Sends an event to clients of your choice, for example those who can see something. It is packed
+/// once for all of them.
+pub fn Server.send_to<Up, Down: Contract + bind.Pack>(mut s: Server<Up, Down>, peers: [Peer], event: Down) -> u64 {
+    let .Some((slot, latest)) = s.prepare(event) else { return 0 }
+    let bytes = s.store.slots[slot.to_u64()].bytes.len()
+    let refs: u32 = 0
+    for k in 0..peers.len() { if s.find(peers[k]) is .Some(i) { s.queue(i, slot, bytes, latest, mut refs) } }
+    s.settle(slot, refs)
+}
+
+/// Packs an event. `latest` is `.None` for `Sure` ones.
+priv fn Server.prepare<Up, Down: Contract + bind.Pack>(mut s: Server<Up, Down>, event: Down) -> Option<(u32, Option<bool>)> {
+    prepare(mut s.store, event, s.limits)
+}
+
+priv fn prepare<E: Contract + bind.Pack>(mut store: Store, event: E, limits: Limits) -> Option<(u32, Option<bool>)> {
+    let slot = store_put(mut store, event, PLAIN, 0, limits.packet.to_u64() - HEAD)?
+    let i = slot.to_u64()
+    // `Pack` writes the event's number first.
+    let kind = kind_of(store.draft.view_of())
+    let rule = Contract.rule<E>(kind) ?? Rule { delivery: .Sure, level: 0 }
+    if rule.delivery == .Sure { return .Some((slot, .None)) }
+    store.slots[i].bytes[0] |= LOOSE.to_u8()
+    if rule.delivery == .Loose { return .Some((slot, .Some(false))) }
+    store.slots[i].kind = kind.to_u32()
+    store.slots[i].key = Contract.key(event)
+    .Some((slot, .Some(true)))
+}
+
+/// The number at the start of a packed event.
+priv fn kind_of(bytes: [u8]) -> u64 {
+    let r = reader_for(0, bytes.len())
+    try { bind.unsigned(bytes, mut r, NONE.to_u64())? } catch { Malformed { .. } => 0 }
+}
+
+/// Queues a message for the client in seat `i`, if there is one.
+@inline
+priv fn Server.queue<Up, Down>(mut s: Server<Up, Down>, i: u64, slot: u32, bytes: u64, latest: Option<bool>, mut refs: u32) {
+    if !s.seats[i].taken { return }
+    let link = s.seats[i].link
+    // Counted before it is queued: it may take the place of itself.
+    s.store.slots[slot.to_u64()].refs += 1
+    match latest {
+        .None => {
+            if !lane_push_sure(mut s.seats[i].lane, slot, bytes, s.limits) {
+                s.store.slots[slot.to_u64()].refs -= 1
+                s.doomed.push(i.to_u32())
+                return
+            }
+        },
+        .Some(latest) => {
+            // Nobody waits for old news on the way back.
+            if link == NONE && !latest {
+                s.store.slots[slot.to_u64()].refs -= 1
+                return
+            }
+            if lane_push_loose(mut s.seats[i].lane, mut s.store, slot, latest, s.limits) { s.dropped += 1 }
+        },
+    }
+    refs += 1
+    if link != NONE { s.list(link) }
+}
+
+priv fn Server.queue_room<Up, Down>(mut s: Server<Up, Down>, room: u64, not: u64, slot: u32, bytes: u64, latest: Option<bool>, mut refs: u32) {
+    let .Some(at) = s.rooms.index_of_opt(room) else { return }
+    for k in 0..s.rooms.values_view()[at].len() {
+        let i = s.rooms.values_view()[at][k].to_u64()
+        if i != not { s.queue(i, slot, bytes, latest, mut refs) }
+    }
+}
+
+/// Ends a broadcast: lets go of the message, and parts with those who hold too many.
+priv fn Server.settle<Up, Down>(mut s: Server<Up, Down>, slot: u32, refs: u32) -> u64 {
+    store_drop(mut s.store, slot, 1)
+    while s.doomed.try_pop() is .Some(seat) {
+        // It can be named twice.
+        if s.seats[seat.to_u64()].taken { s.finish(seat, .TooSlow) }
+    }
+    refs.to_u64()
+}
+
+/// Sends a request. A [[Got.Reply]] with this ticket follows, or [[Got.Unanswered]] after `within`
+/// milliseconds. `.None` when the client is gone, has too many open requests, or the event does not
+/// fit into a packet.
+pub fn Server.ask<Up, Down: Contract + bind.Pack>(mut s: Server<Up, Down>, peer: Peer, event: Down, now: u64, within: u64) -> Option<Ticket> {
+    let i = s.find(peer)?
+    let id = lane_open_ask(mut s.seats[i].lane, now.saturating_add(within), s.limits)?
+    if !s.queue_one(i, event, ASK, id) {
+        let _ = s.seats[i].lane.asks.try_pop()
+        return .None
+    }
+    .Some(Ticket { id })
+}
+
+/// Answers a request of a client. `false` when its session is over.
+pub fn Server.reply<Up, Down: Contract + bind.Pack>(mut s: Server<Up, Down>, ask: Ask, event: Down) -> bool {
+    let .Some(i) = s.find(ask.from) else { return false }
+    s.queue_one(i, event, REPLY, ask.id)
+}
+
+priv fn Server.queue_one<Up, Down: Contract + bind.Pack>(mut s: Server<Up, Down>, i: u64, event: Down, form: u64, id: u32) -> bool {
+    let .Some(slot) = store_put(mut s.store, event, form, id, s.limits.packet.to_u64() - HEAD) else { return false }
+    let refs: u32 = 0
+    let bytes = s.store.slots[slot.to_u64()].bytes.len()
+    s.queue(i, slot, bytes, .None, mut refs)
+    s.settle(slot, refs) == 1
+}
+
+/// Lets a client into a room. Only you can do that: a client asks with an event of your contract.
+/// `false` when it is gone, in the room already or in too many.
+pub fn Server.join<Up, Down>(mut s: Server<Up, Down>, peer: Peer, room: u64) -> bool {
+    let .Some(i) = s.find(peer) else { return false }
+    if s.seats[i].rooms.len() >= s.limits.rooms.to_u64() || s.seats[i].rooms.contains(room) { return false }
+    s.seats[i].rooms.push(room)
+    let at = s.rooms.ensure(room, [])
+    s.rooms.with_value_mut(at, { mut all => all.push(peer.seat) })
+    true
+}
+
+/// Takes a client out of a room. It leaves all rooms when its session ends.
+pub fn Server.leave<Up, Down>(mut s: Server<Up, Down>, peer: Peer, room: u64) -> bool {
+    let .Some(i) = s.find(peer) else { return false }
+    let .Some(at) = s.seats[i].rooms.find_index({ r => r == room }) else { return false }
+    let _ = s.seats[i].rooms.swap_remove(at) ?? 0
+    s.drop_from_room(peer.seat, room)
+    true
+}
+
+priv fn Server.drop_from_room<Up, Down>(mut s: Server<Up, Down>, seat: u32, room: u64) {
+    let .Some(at) = s.rooms.index_of_opt(room) else { return }
+    s.rooms.with_value_mut(at, { mut all => if all.find_index({ x => x == seat }) is .Some(k) { let _ = all.swap_remove(k) ?? 0 } })
+    if s.rooms.values_view()[at].is_empty() { let _ = s.rooms.remove(room) ?? [] }
+}
+
+/// The clients in a room, with those that are away.
+pub fn Server.members<Up, Down>(s: Server<Up, Down>, room: u64) -> Vec<Peer> {
+    let out: Vec<Peer> = []
+    if s.rooms.index_of_opt(room) is .Some(at) {
+        for seat in s.rooms.values_view()[at] { out.push(Peer { seat, turn: s.seats[seat.to_u64()].turn }) }
+    }
+    out
+}
+
+/// Whether a client is in a room.
+pub fn Server.is_in<Up, Down>(s: Server<Up, Down>, peer: Peer, room: u64) -> bool {
+    s.find(peer) is .Some(i) && s.seats[i].rooms.contains(room)
+}
+
+/// What happened next, in order. Take everything after each `receive` and each `tick`.
+pub fn Server.next<Up, Down>(mut s: Server<Up, Down>) -> Option<Got<Up>> {
+    while s.inbox.pop_front() is .Some(a) {
+        if a.level == 0 || s.allows(a.got, a.level) { return .Some(a.got) }
+        s.denied += 1
+    }
+    .None
+}
+
+/// Whether the client that sent this has the level for it, or had it when its session ended.
+priv fn Server.allows<Up, Down>(s: Server<Up, Down>, got: Got<Up>, level: u8) -> bool {
+    let .Event { from, .. } = got else { return true }
+    let i = from.seat.to_u64()
+    s.seats[i].turn == from.turn && s.seats[i].level >= level
+}
+
+/// Does what depends on time. Call it some ten times a second. It looks at every client.
+pub fn Server.tick<Up, Down>(mut s: Server<Up, Down>, now: u64) {
+    let silence = s.limits.silence.to_u64()
+    for k in 0..s.links.len() {
+        match s.links[k].state {
+            .New => if now >= s.links[k].since + silence { s.refuse(k.to_u32(), .Gone) },
+            .Bound { seat, .. } => {
+                let i = seat.to_u64()
+                if now >= s.seats[i].lane.heard + silence {
+                    s.lose(seat, now)
+                    s.links[k].state = .Last { kind: BYE, why: .Gone }
+                    s.list(k.to_u32())
+                    continue
+                }
+                let again = lane_retry(mut s.seats[i].lane, now, s.limits)
+                if again || lane_due(s.seats[i].lane, now, s.limits) { s.list(k.to_u32()) }
+            },
+            _ => (),
+        }
+    }
+    let keep = s.limits.keep.to_u64()
+    for i in 0..s.seats.len() {
+        if !s.seats[i].taken { continue }
+        if s.seats[i].link == NONE && now >= s.seats[i].away_since + keep {
+            s.leave_seat(i.to_u32(), .Gone)
+            continue
+        }
+        if s.seats[i].lane.asks.is_empty() { continue }
+        let peer = Peer { seat: i.to_u32(), turn: s.seats[i].turn }
+        lane_expire_asks(mut s.seats[i].lane, now, peer, mut s.inbox)
+    }
+}
+
+/// A connection with something to send. Call [[Server.write]] for it until that does not return
+/// [[Next.Send]].
+pub fn Server.ready<Up, Down>(mut s: Server<Up, Down>) -> Option<Link> {
+    while s.ready.try_pop() is .Some(at) {
+        let i = at.to_u64()
+        s.links[i].listed = false
+        if s.links[i].state is .Free {
+            s.free_links.push(at)
+            continue
+        }
+        return .Some(Link { at, turn: s.links[i].turn })
+    }
+    .None
+}
+
+/// Writes the next packet for a connection into `out`, which it clears first. After
+/// [[Next.Close]] the connection is over for this server.
+pub fn Server.write<Up, Down>(mut s: Server<Up, Down>, link: Link, now: u64, mut out: Vec<u8>) -> Next {
+    out.clear()
+    if !s.knows(link) { return .Close }
+    let i = link.at.to_u64()
+    match s.links[i].state {
+        .New | .Free => .Wait,
+        .Last { kind, why } => {
+            // First the packet, then the end.
+            if kind == 0 {
+                s.release(link.at)
+                return .Close
+            }
+            put_code(mut out, kind, why)
+            s.links[i].state = .Last { kind: 0, why }
+            .Send
+        },
+        .Bound { seat, greet, resumed } => {
+            let k = seat.to_u64()
+            if greet {
+                put_packet(mut out, WELCOME, Welcome { pass: s.seats[k].pass, resumed, have: s.seats[k].lane.expected })
+                s.links[i].state = .Bound { seat, greet: false, resumed }
+                return .Send
+            }
+            if lane_write(mut s.seats[k].lane, mut s.store, now, s.limits, mut out) { .Send } else { .Wait }
+        },
+    }
+}
+
+/// How busy a [[Server]] is.
+@derive(Copy, Eq, Show)
+pub struct Load {
+    pub clients: u64,
+    /// Connections, with those that have not said hello.
+    pub links: u64,
+    pub rooms: u64,
+    /// Events that wait or are not confirmed, a broadcast counted once.
+    pub events: u64,
+    /// Events that clients were not allowed to send.
+    pub denied: u64,
+    /// `Latest` and `Loose` events dropped because too many waited.
+    pub dropped: u64,
+    /// Bytes allocated, without the inbox and what the map of rooms needs itself.
+    pub bytes: u64,
+}
+
+/// Counts it. It looks at every client.
+pub fn Server.load<Up, Down>(s: Server<Up, Down>) -> Load {
+    let bytes = s.seats.cap() * std.mem.size_of<Seat>() + s.links.cap() * std.mem.size_of<LinkRow>() +
+        (s.free_seats.cap() + s.free_links.cap() + s.ready.cap()) * 4 + store_bytes(s.store)
+    for i in 0..s.seats.len() { bytes += lane_bytes(s.seats[i].lane) + s.seats[i].rooms.cap() * 8 }
+    let links: u64 = 0
+    for l in s.links { if !(l.state is .Free) { links += 1 } }
+    for all in s.rooms.values_view() { bytes += all.cap() * 4 }
+    Load {
+        clients: s.taken,
+        links,
+        rooms: s.rooms.len(),
+        events: s.store.slots.len() - s.store.free.len(),
+        denied: s.denied,
+        dropped: s.dropped,
+        bytes,
+    }
+}

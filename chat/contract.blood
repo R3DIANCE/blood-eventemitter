@@ -1,0 +1,23 @@
+/// What both programs share.
+namespace chat
+
+/// What clients send.
+@derive(bind.Pack, eventemitter.shared.Contract)
+enum Up {
+    Enter { name: str },
+    @eventemitter.shared.Contract(level: 1)
+    Say { text: str },
+    @eventemitter.shared.Contract(level: 1)
+    HowMany,
+}
+
+/// What the server sends.
+@derive(bind.Pack, eventemitter.shared.Contract)
+enum Down {
+    Said { who: str, text: str },
+    Here(u64),
+}
+
+const ROOM: u64 = 1
+
+fn limits() -> eventemitter.shared.Limits { eventemitter.shared.Limits { packet: 4096 } }

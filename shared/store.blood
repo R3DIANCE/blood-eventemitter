@@ -1,0 +1,72 @@
+/// The bytes of events on their way. A broadcast is in here once, however many it goes to.
+namespace eventemitter.shared
+
+priv const NONE: u32 = 0xffff_ffff
+/// Buffers above this size are given back after use.
+priv const KEPT: u64 = 4096
+
+priv struct Slot {
+    /// The message as it goes into a packet.
+    bytes: Vec<u8>,
+    refs: u32,
+    /// For `Latest` events: what replaces what.
+    kind: u32,
+    key: u64,
+}
+
+priv struct Store {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    /// Where events are packed first, to know their length.
+    draft: Vec<u8>,
+}
+
+priv fn store_new() -> Store { Store { slots: [], free: [], draft: [] } }
+
+/// How a message starts: its length and one of these.
+priv const PLAIN: u64 = 0
+priv const ASK: u64 = 1
+priv const REPLY: u64 = 2
+priv const LOOSE: u64 = 3
+
+/// Packs an event as a message. The caller holds it once and has to let go of it. `.None` when it has more than `most` bytes.
+priv fn store_put<E: bind.Pack>(mut s: Store, event: E, form: u64, id: u32, most: u64) -> Option<u32> {
+    s.draft.clear()
+    bind.Pack.pack(event, mut s.draft.items)
+    let n = s.draft.len()
+    if n > most { return .None }
+    let at = match s.free.try_pop() {
+        .Some(at) => at,
+        .None => {
+            s.slots.push(Slot { bytes: [], refs: 0, kind: 0, key: 0 })
+            (s.slots.len() - 1).to_u32()
+        },
+    }
+    let i = at.to_u64()
+    s.slots[i].refs = 1
+    bind.Pack.pack((n << 2) | form, mut s.slots[i].bytes.items)
+    if form == ASK || form == REPLY { bind.Pack.pack(id, mut s.slots[i].bytes.items) }
+    append(mut s.slots[i].bytes, s.draft.view_of())
+    .Some(at)
+}
+
+/// Lets go of a message `n` times.
+priv fn store_drop(mut s: Store, at: u32, n: u32) {
+    let i = at.to_u64()
+    s.slots[i].refs -= n
+    if s.slots[i].refs > 0 { return }
+    if s.slots[i].bytes.cap() > KEPT { s.slots[i].bytes = [] } else { s.slots[i].bytes.clear() }
+    s.free.push(at)
+}
+
+priv fn append(mut out: Vec<u8>, bytes: [u8]) {
+    let at = out.len()
+    out.items.reserve(bytes.len())
+    out.items.copy_from_slice(at, bytes, 0, bytes.len())
+}
+
+priv fn store_bytes(s: Store) -> u64 {
+    let n = s.slots.cap() * std.mem.size_of<Slot>() + s.free.cap() * 4 + s.draft.cap()
+    for i in 0..s.slots.len() { n += s.slots[i].bytes.cap() }
+    n
+}

@@ -65,6 +65,34 @@ No benchmark allocates once warm: `blood bench` counts 0 allocations for each st
 replacing one of 100,000 listeners. There it is 1 in 60,000, while the storage still grows to its
 final size. The README lists the bytes for each part, and tests check the numbers for listeners.
 
+## eventemitter.shared
+
+The code is in [shared_bench.blood](shared/shared_bench.blood). The event has a number and two
+coordinates and takes 11 bytes. There is no network in these numbers. "To 1 client" means: send the
+event, write a packet for the client, and take the packet with its confirmation. "By hand" packs the
+event for each client into a buffer of its own and does nothing else: no numbers, no confirmations,
+nothing kept to send again. Two of the 7 rounds were repeated because
+another program was compiling during them.
+
+| | this package | by hand |
+|---|---|---|
+| to 1 client | 47.7 (46.2 to 49.3) | 8.1 (7.8 to 8.6) |
+| to 100 | 3,164 (3,142 to 3,503) | 836 (822 to 960) |
+| to 10,000 | 332,588 (325,469 to 341,056) | 89,605 (87,964 to 95,097) |
+| 100 events to a room of 100 among 10,000 clients | 278,569 (259,431 to 450,275) |  |
+| 100 events from a client, handled and confirmed | 3,432 (3,356 to 3,472) |  |
+| `tick` with 10,000 clients and nothing to do | 79,553 (77,413 to 83,777) |  |
+| pack one event into a buffer that is used again | 3.9 (3.8 to 4.1) |  |
+| the same with `blood_core.packed` | 8.6 (8.4 to 9.3) |  |
+| read one | 2.7 (2.6 to 3.2) |  |
+
+None of these allocates, except `blood_core.packed`, which makes a new buffer each time. That is why
+events are packed with `bind.Pack` into buffers that stay, and `blood_core` does the rest: the
+fingerprint of the contract, the passes of the clients, and reading the first packets strictly.
+
+An event as small as this one is packed so fast that doing it once for all clients saves no time. It
+saves memory: 4 bytes for each client instead of a copy.
+
 ## Why it is built this way
 
 Measured on the same thread with trial versions that are not in the repository, one run each.

@@ -1,0 +1,246 @@
+/// `Client`: one session with a server, over one connection after the other.
+namespace eventemitter.shared
+
+@derive(Copy)
+priv enum Stage {
+    /// There is no connection.
+    Off,
+    /// The connection stands, and the hello has gone out at that time or not yet.
+    Greeting { sent: u64 },
+    Open,
+    /// It says goodbye and is over then.
+    Leaving,
+    Over,
+}
+
+/// The client's side of a contract: it sends `Up` and receives `Down`.
+///
+/// Like [[Server]] it owns no connection and reads no clock: call `open`, `receive`, `close`,
+/// `tick`, `write` and `next`. After the connection broke, connect again and call `open`. The
+/// session goes on as if nothing had happened, if the server still has it.
+pub struct Client<Up, Down> {
+    priv limits: Limits,
+    priv contract: blood_core.ContentDigest,
+    priv store: Store,
+    priv lane: Lane,
+    priv stage: Stage,
+    priv pass: Option<Pass>,
+    /// Where the numbers of this session start in the numbers that `send` has given out.
+    priv first: u64,
+    priv given: u64,
+    priv inbox: std.VecDeque<Arrived<Down>>,
+    priv dropped: u64,
+    priv up: Option<Up>,
+}
+
+/// A client that is not connected. What it sends now goes out when it is.
+pub fn Client.new<Up: Contract, Down: Contract>(limits: Limits) -> Client<Up, Down> {
+    let limits = sane(limits)
+    Client {
+        limits,
+        contract: fingerprint<Up, Down>(),
+        store: store_new(),
+        lane: lane_new(limits, 0),
+        stage: .Off,
+        pass: .None,
+        first: 0,
+        given: 0,
+        inbox: std.VecDeque.new(),
+        dropped: 0,
+        up: .None,
+    }
+}
+
+/// A connection to the server stands.
+pub fn Client.open<Up, Down>(mut c: Client<Up, Down>, now: u64) {
+    if c.stage is .Over { return }
+    c.stage = .Greeting { sent: 0 }
+    c.lane.heard = now
+}
+
+/// The connection broke, or you closed it.
+pub fn Client.close<Up, Down>(mut c: Client<Up, Down>, now: u64) {
+    if c.stage is .Open { c.inbox.push_back(Arrived { level: 0, got: .Away { peer: SERVER } }) }
+    if c.stage is .Leaving { c.stage = .Over }
+    if !(c.stage is .Over) { c.stage = .Off }
+    c.lane.heard = now
+}
+
+/// Whether events travel now.
+pub fn Client.is_open<Up, Down>(c: Client<Up, Down>) -> bool { c.stage is .Open }
+
+/// Whether the session is over for good: the server ended or refused it, or [[Client.leave]] did.
+/// Make a new `Client` to connect again.
+pub fn Client.is_over<Up, Down>(c: Client<Up, Down>) -> bool { c.stage is .Over }
+
+/// Ends the session. The next [[Client.write]] says goodbye.
+pub fn Client.leave<Up, Down>(mut c: Client<Up, Down>) {
+    c.stage = if c.stage is .Open { .Leaving } else { .Over }
+}
+
+priv fn Client.end<Up, Down>(mut c: Client<Up, Down>, why: Why) {
+    c.stage = .Over
+    lane_expire_asks(mut c.lane, std.u64.MAX, SERVER, mut c.inbox)
+    let _ = lane_empty(mut c.lane, mut c.store)
+    c.inbox.push_back(Arrived { level: 0, got: .Left { peer: SERVER, why } })
+}
+
+/// A packet arrived. Returns `false` for a connection that is over: close it.
+pub fn Client.receive<Up, Down: Contract + bind.Pack>(mut c: Client<Up, Down>, bytes: [u8], now: u64) -> bool {
+    if c.stage is (.Over | .Off | .Leaving) { return false }
+    if bytes.len() < 2 || bytes.len() > c.limits.packet.to_u64() {
+        c.end(.Malformed)
+        return false
+    }
+    c.lane.heard = now
+    if bytes[0] == REFUSED || bytes[0] == BYE {
+        c.end(why_of(bytes[1]))
+        return false
+    }
+    if bytes[0] == WELCOME {
+        // It comes again when the hello did.
+        if c.stage is .Open { return true }
+        let .Some(w) = body_of<Welcome>(bytes) else {
+            c.end(.Malformed)
+            return false
+        }
+        c.begin(w, now)
+        return !(c.stage is .Over)
+    }
+    if !(c.stage is .Open) {
+        // It overtook the welcome. What matters comes again.
+        if c.limits.unreliable { return true }
+        c.end(.Malformed)
+        return false
+    }
+    let took = lane_take(mut c.lane, mut c.store, bytes, now, c.limits, SERVER, false, mut c.inbox)
+    if took is .Bad(why) {
+        c.end(why)
+        return false
+    }
+    true
+}
+
+/// The server takes this client in, for the session it had or for a new one.
+priv fn Client.begin<Up, Down>(mut c: Client<Up, Down>, w: Welcome, now: u64) {
+    let lost: u64 = 0
+    if w.resumed {
+        if c.pass != .Some(w.pass) || !lane_confirm(mut c.lane, mut c.store, w.have, now, c.limits) {
+            c.end(.Malformed)
+            return
+        }
+        lane_rewind(mut c.lane)
+    } else {
+        if c.pass is .Some(_) {
+            // The server no longer has the session. What it saw of these events nobody can tell,
+            // and they may make no sense to it now.
+            lane_expire_asks(mut c.lane, std.u64.MAX, SERVER, mut c.inbox)
+            lost = lane_empty(mut c.lane, mut c.store)
+            c.first = c.given
+            let next_ask = c.lane.next_ask
+            c.lane = lane_new(c.limits, now)
+            c.lane.next_ask = next_ask
+        }
+        c.pass = .Some(w.pass)
+    }
+    c.lane.heard = now
+    c.lane.spoke = now
+    c.stage = .Open
+    c.inbox.push_back(Arrived { level: 0, got: .Opened { peer: SERVER, resumed: w.resumed, lost } })
+}
+
+/// Names a `Sure` event, to learn whether it has arrived.
+@derive(Copy, Eq, Show)
+pub struct Sent { priv number: u64 }
+
+/// Sends an event. While there is no connection it waits for one.
+///
+/// `.None`, and the event is not sent, when it does not fit into a packet, when too many are
+/// unconfirmed, or when the session is over.
+pub fn Client.send<Up: Contract + bind.Pack, Down>(mut c: Client<Up, Down>, event: Up) -> Option<Sent> {
+    if c.stage is (.Over | .Leaving) { return .None }
+    let (slot, latest) = prepare(mut c.store, event, c.limits)?
+    match latest {
+        .None => c.queue(slot),
+        .Some(latest) => {
+            if lane_push_loose(mut c.lane, mut c.store, slot, latest, c.limits) { c.dropped += 1 }
+            .Some(Sent { number: std.u64.MAX })
+        },
+    }
+}
+
+priv fn Client.queue<Up, Down>(mut c: Client<Up, Down>, slot: u32) -> Option<Sent> {
+    if !lane_push_sure(mut c.lane, slot, c.store.slots[slot.to_u64()].bytes.len(), c.limits) {
+        store_drop(mut c.store, slot, 1)
+        return .None
+    }
+    c.given += 1
+    .Some(Sent { number: c.given - 1 })
+}
+
+/// Whether the server has confirmed an event. That takes a moment also when nothing is lost, and
+/// says that it has arrived there, not what became of it. Always `false` for `Loose` and `Latest`
+/// events and for those of a session that was lost.
+pub fn Client.arrived<Up, Down>(c: Client<Up, Down>, sent: Sent) -> bool {
+    sent.number >= c.first && sent.number - c.first < c.lane.base
+}
+
+/// How many `Sure` events are not confirmed.
+pub fn Client.unconfirmed<Up, Down>(c: Client<Up, Down>) -> u64 { c.lane.end - c.lane.base }
+
+/// Sends a request. A [[Got.Reply]] with this ticket follows, or [[Got.Unanswered]] after `within`
+/// milliseconds. `.None` for the same reasons as in [[Client.send]], or when too many are open.
+pub fn Client.ask<Up: Contract + bind.Pack, Down>(mut c: Client<Up, Down>, event: Up, now: u64, within: u64) -> Option<Ticket> {
+    if c.stage is (.Over | .Leaving) { return .None }
+    let id = lane_open_ask(mut c.lane, now.saturating_add(within), c.limits)?
+    if !c.queue_one(event, ASK, id) {
+        let _ = c.lane.asks.try_pop()
+        return .None
+    }
+    .Some(Ticket { id })
+}
+
+/// Answers a request of the server.
+pub fn Client.reply<Up: Contract + bind.Pack, Down>(mut c: Client<Up, Down>, ask: Ask, event: Up) -> bool {
+    if c.stage is (.Over | .Leaving) { return false }
+    c.queue_one(event, REPLY, ask.id)
+}
+
+priv fn Client.queue_one<Up: Contract + bind.Pack, Down>(mut c: Client<Up, Down>, event: Up, form: u64, id: u32) -> bool {
+    let .Some(slot) = store_put(mut c.store, event, form, id, c.limits.packet.to_u64() - HEAD) else { return false }
+    c.queue(slot) is .Some(_)
+}
+
+/// What happened next, in order. Take everything after each `receive` and each `tick`.
+pub fn Client.next<Up, Down>(mut c: Client<Up, Down>) -> Option<Got<Down>> { .Some(c.inbox.pop_front()?.got) }
+
+/// Does what depends on time. Call it some ten times a second. Returns `false` when the server has
+/// been silent for too long: close the connection and make another.
+pub fn Client.tick<Up, Down>(mut c: Client<Up, Down>, now: u64) -> bool {
+    lane_expire_asks(mut c.lane, now, SERVER, mut c.inbox)
+    let _ = lane_retry(mut c.lane, now, c.limits)
+    c.stage is (.Off | .Over) || now < c.lane.heard + c.limits.silence.to_u64()
+}
+
+/// Writes the next packet into `out`, which it clears first. Call it until it does not return
+/// [[Next.Send]], after everything you have sent and after each `tick`.
+pub fn Client.write<Up, Down>(mut c: Client<Up, Down>, now: u64, mut out: Vec<u8>) -> Next {
+    out.clear()
+    match c.stage {
+        .Off => .Wait,
+        .Over => .Close,
+        .Leaving => {
+            put_code(mut out, BYE, .Ended)
+            c.stage = .Over
+            .Send
+        },
+        .Greeting { sent } => {
+            // Times are kept one higher, so that 0 is never one.
+            if sent != 0 && (!c.limits.unreliable || now + 1 < sent + c.limits.resend.to_u64()) { return .Wait }
+            put_packet(mut out, HELLO, Hello { contract: c.contract, pass: c.pass, have: c.lane.expected })
+            c.stage = .Greeting { sent: now + 1 }
+            .Send
+        },
+        .Open => if lane_write(mut c.lane, mut c.store, now, c.limits, mut out) { .Send } else { .Wait },
+    }
+}

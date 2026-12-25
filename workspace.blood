@@ -1,4 +1,4 @@
 Workspace {
-    members: ["eventemitter"]
+    members: ["eventemitter", "shared", "chat"]
     toolchain: "0.0.23"
 }

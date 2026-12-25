@@ -1,0 +1,74 @@
+namespace chat
+
+/// What a client reports at the end.
+struct Report { heard: u64, in_order: bool, here: u64, connected: u64 }
+
+/// Says `lines` lines and breaks its own connection every `cut` of them. It ends when it has heard
+/// all of them back and knows how many are here.
+fn talk(port: u16, name: str, lines: u64, cut: u64) -> Report needs { std.sys.Net, std.sys.Clock } {
+    let client: eventemitter.shared.Client<Up, Down> = eventemitter.shared.Client.new(limits())
+    let backoff = eventemitter.shared.Backoff.new(10, 1000, now())
+    let r = Report { heard: 0, in_order: true, here: 0, connected: 0 }
+    let said: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    let packet: Vec<u8> = []
+    client.send(.Enter { name: name.clone() })
+    while !client.is_over() {
+        let Option.Some(fd) = dial(port) else {
+            std.sys.Clock.sleep(std.time.millis(backoff.next().to_i64()))
+            continue
+        }
+        let socket = Socket.new(move fd)
+        client.open(now())
+        let alive = true
+        while alive {
+            let time = now()
+            alive = client.tick(time) && socket.fill(mut bytes)
+            while alive {
+                match try { socket.stream.next()? } catch { Malformed { .. } => { alive = false; .None } } {
+                    .Some(p) => alive = client.receive(p, time),
+                    .None => break,
+                }
+            }
+            while client.next() is .Some(got) {
+                match got {
+                    .Opened { .. } => {
+                        r.connected += 1
+                        backoff.reset()
+                    },
+                    .Event { event: .Said { who, text }, .. } => if who == name {
+                        r.in_order = r.in_order && text == "line ${r.heard}"
+                        r.heard += 1
+                        if r.heard == lines { client.ask(.HowMany, time, 5000) }
+                    },
+                    .Reply { event: .Here(n), .. } => {
+                        r.here = n
+                        client.leave()
+                    },
+                    _ => (),
+                }
+            }
+            let hang_up = false
+            if client.is_open() && said < lines {
+                client.send(.Say { text: "line $said" })
+                said += 1
+                hang_up = said % cut == 0
+            }
+            while client.write(time, mut packet) == .Send { eventemitter.shared.put_in_stream(packet.view_of(), mut socket.out) }
+            alive = alive && socket.flush() && !hang_up && !client.is_over()
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        socket.close()
+        client.close(now())
+    }
+    r
+}
+
+fn dial(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Some(move fd)
+    } catch { std.sys.IoError { .. } => .None }
+}

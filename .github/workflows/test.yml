@@ -24,14 +24,21 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood test --release
-      # The package as other projects get it: added as a dependency, where stricter rules apply.
-      - name: Check a project that adds this commit, and run the program of the README in it
+      - name: Run the chat, a server and two clients whose connections break
+        run: |
+          blood build chat.main -o "$RUNNER_TEMP/chat"
+          sh tools/chat.sh "$RUNNER_TEMP/chat"
+      # The packages as other projects get them: added as dependencies, where stricter rules apply.
+      - name: Check projects that add this commit, and run the program of each README in them
         if: github.event_name == 'push'
         run: |
-          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
-          printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > package.blood
-          printf 'namespace app\nfn main() {}\n' > main.blood
-          blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path eventemitter --name eventemitter
-          grep -q "$GITHUB_SHA" package.blood
-          sh "$GITHUB_WORKSPACE/tools/readme.sh" "$GITHUB_WORKSPACE/eventemitter/README.md"
-          blood check
+          for part in eventemitter shared; do
+            name=eventemitter; [ $part = shared ] && name=eventemitter.shared
+            mkdir "$RUNNER_TEMP/$part" && cd "$RUNNER_TEMP/$part"
+            printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > package.blood
+            printf 'namespace app\nfn main() {}\n' > main.blood
+            blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path $part --name $name
+            grep -q "$GITHUB_SHA" package.blood
+            sh "$GITHUB_WORKSPACE/tools/readme.sh" "$GITHUB_WORKSPACE/$part/README.md"
+            blood check
+          done

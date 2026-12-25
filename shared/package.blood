@@ -1,0 +1,14 @@
+/// Events that client and server share, on top of any connection: one contract for both sides,
+/// broadcasts and rooms, acknowledgements, requests with replies, and no lost events after a
+/// reconnect. Free of host access: it hands you bytes to send and you hand it the bytes you got.
+Package {
+    name: "eventemitter.shared"
+    version: "0.2.0"
+    caps: []
+    batches: [
+        Batch { name: "shared", include: ["shared/*.blood"], exclude: ["shared/*_tests.blood", "shared/*_bench.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["shared/*_tests.blood", "shared/*_bench.blood"] }
+    ]
+    deps: [Dep { name: "blood_core", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

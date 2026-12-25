@@ -1,0 +1,46 @@
+/// The packets that open and close a session.
+namespace eventemitter.shared
+
+/// Changes when packets change, so that old and new programs refuse each other clearly.
+priv const VERSION: u8 = 1
+/// No such packet is longer.
+priv const MOST_HELLO: u64 = 128
+
+/// Proves that a client is the one that had a session. Who reads it from an unencrypted connection
+/// can take the session over.
+@derive(Copy, Eq, bind.Pack)
+priv struct Pass { seat: u32, turn: u32, a: u64, b: u64 }
+
+@derive(bind.Pack)
+priv struct Hello {
+    contract: blood_core.ContentDigest,
+    /// The session to go on with, and how many `Sure` events of it have arrived.
+    pass: Option<Pass>,
+    have: u64,
+}
+
+@derive(bind.Pack)
+priv struct Welcome {
+    pass: Pass,
+    resumed: bool,
+    have: u64,
+}
+
+/// Writes a packet: its first byte, the version and the body.
+priv fn put_packet<T: bind.Pack>(mut out: Vec<u8>, kind: u8, body: T) {
+    out.clear()
+    out.push(kind)
+    out.push(VERSION)
+    append(mut out, blood_core.packed(body).view_of())
+}
+
+/// The body of a packet whose first two bytes were checked.
+priv fn body_of<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+    try { .Some(blood_core.unpacked_within<T>(bytes[2..bytes.len()], MOST_HELLO)?) } catch { Malformed { .. } => .None }
+}
+
+priv fn put_code(mut out: Vec<u8>, kind: u8, why: Why) {
+    out.clear()
+    out.push(kind)
+    out.push(code_of(why))
+}

@@ -1,0 +1,201 @@
+/// `Contract`: what both sides must agree on, and its deriver.
+namespace eventemitter.shared
+
+/// How an event travels.
+@derive(Copy, Eq, Show)
+pub enum Delivery {
+    /// In order and once, also across a reconnect, as long as the session lives.
+    Sure,
+    /// At most once, and only the newest for each key: it replaces an older one that still waits,
+    /// and one that arrives after a newer one is dropped. For positions and other states.
+    Latest,
+    /// At most once. For what is worthless when it is late.
+    Loose,
+}
+
+/// What a contract says about one event.
+@derive(Copy, Eq, Show)
+pub struct Rule {
+    pub delivery: Delivery,
+    /// The level a client needs to send it. See [[Server.set_level]].
+    pub level: u8,
+}
+
+/// What `@eventemitter.shared.Contract(..)` may set on an event, or on a field of one.
+pub struct ContractAttrs {
+    /// On an event: how it travels.
+    pub delivery: Delivery = .Sure,
+    /// On an event: the level a client needs to send it.
+    pub level: u8 = 0,
+    /// On an unsigned number of a `.Latest` event: events with different keys do not replace each
+    /// other.
+    pub key: bool = false,
+}
+
+/// The events one side sends: an enum with a variant for each.
+///
+///     @derive(bind.Pack, eventemitter.shared.Contract)
+///     enum ToServer {
+///         Say { text: str },
+///         @eventemitter.shared.Contract(delivery: .Latest)
+///         Moved { x: f32, y: f32 },
+///     }
+///
+/// An event's number is its place in the enum. Both sides compare a fingerprint of the names,
+/// types and rules when they connect, so they never read each other's bytes wrongly.
+@deriver(derive_contract, attrs: ContractAttrs, uses: [Rule, Delivery, key_u8, key_u16, key_u32])
+pub trait Contract {
+    /// The names, types and rules of all events as text.
+    fn describe() -> str from {};
+    /// The rule for an event's number, or `.None` when there is no such event.
+    fn rule(number: u64) -> Option<Rule>;
+    /// The key of a `.Latest` event, 0 without one.
+    fn key(e: Self) -> u64;
+}
+
+/// Writes `impl Contract` for an enum.
+@budget(max_steps: 8000000)
+pub fn derive_contract(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let variants = match std.meta.def_info(s, s.target).shape {
+        .Enum { linear: false, variants } => variants,
+        _ => fail std.meta.Refused { field: "", reason: "a contract is an enum with a variant for each event" },
+    }
+    if variants.is_empty() { fail std.meta.Refused { field: "", reason: "a contract needs at least one event" } }
+    let b = std.meta.builder(s)
+    let text = ""
+    let rules: Vec<std.meta.MatchArm> = []
+    let keys: Vec<std.meta.MatchArm> = []
+    let seen: Vec<u64> = []
+    let rule_def = std.meta.declared_use(s, "eventemitter.shared.Rule")?
+    let how = std.meta.declared_use(s, "eventemitter.shared.Delivery")?
+    for i in 0..variants.len() {
+        let v = variants[i]
+        let delivery = std.meta.attr_variant(v.attrs, "delivery")? ?? "Sure"
+        let level = std.meta.attr_int(v.attrs, "level", 0)?
+        if std.meta.has_attr(v.attrs, "key")? {
+            fail std.meta.Refused { field: v.name.clone(), reason: "`key` belongs on a field" }
+        }
+        text = "$text${v.name}:$delivery:$level("
+        let key: Option<std.meta.Field> = .None
+        for f in v.fields {
+            text = "$text${f.name}"
+            if std.meta.attr_bool(f.attrs, "key")? {
+                if delivery != "Latest" || key is .Some(_) || widen(s, f.ty) is .None {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "`key` belongs on one unsigned number of a `.Latest` event" }
+                }
+                text = "$text!"
+                key = .Some(f.clone())
+            }
+            text = "$text ${spell(s, f.ty, mut seen, 0)?},"
+        }
+        text = "$text)"
+        let number = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: i })
+        let unit = std.meta.enum_unit(mut b, how, delivery)
+        let need = std.meta.uint_lit(mut b, level.to_u64())
+        rules.push(std.meta.arm(mut b, number, quote { std.Option.Some { value: $rule_def { delivery: $unit, level: $need } } }))
+        let bound: Vec<std.meta.Field> = []
+        let value = std.meta.u64_lit(mut b, 0)
+        if key is .Some(f) {
+            let name = std.meta.local(mut b, "k_".concat(f.name))
+            bound.push(f.clone())
+            value = match widen(s, f.ty) ?? "" {
+                "" => name,
+                part => {
+                    let to_u64 = std.meta.declared_use(s, "eventemitter.shared.$part")?
+                    quote { $to_u64($name) }
+                },
+            }
+        }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "k_", bound)
+        keys.push(std.meta.arm(mut b, pat, value))
+    }
+    let x = std.meta.param(mut b, 0)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: quote { $text } },
+        std.meta.ImplFn { name: "rule", overflow: .Default, body: quote { match $x { ..$rules, _ => std.Option.None } } },
+        std.meta.ImplFn { name: "key", overflow: .Default, body: quote { match $x { ..$keys } } },
+    ])
+}
+
+/// What turns a key of this type into a `u64`, empty when it is one, and `.None` for other types.
+priv fn widen(s: std.meta.Schema, ty: std.meta.Ty) -> Option<str> {
+    match std.meta.ty_node(s, ty) {
+        .Scalar { kind: .U8 } => .Some("key_u8"),
+        .Scalar { kind: .U16 } => .Some("key_u16"),
+        .Scalar { kind: .U32 } => .Some("key_u32"),
+        .Scalar { kind: .U64 } => .Some(""),
+        _ => .None,
+    }
+}
+
+/// For derived code.
+pub fn key_u8(x: u8) -> u64 { x.to_u64() }
+
+/// For derived code.
+pub fn key_u16(x: u16) -> u64 { x.to_u64() }
+
+/// For derived code.
+pub fn key_u32(x: u32) -> u64 { x.to_u64() }
+
+/// A type with everything in it. A definition is written out the first time and named after that.
+priv fn spell(s: std.meta.Schema, ty: std.meta.Ty, mut seen: Vec<u64>, depth: u64) -> str fails { std.meta.Refused } {
+    if depth > 32 { fail std.meta.Refused { field: "", reason: "types are nested too deeply for a contract" } }
+    match std.meta.ty_node(s, ty) {
+        .Unit => "()",
+        .Bool => "bool",
+        .Str => "str",
+        .Scalar { kind } => scalar_name(kind),
+        .Buf { elem } => "[${spell(s, elem, mut seen, depth + 1)?}]",
+        .Array { len, elem } => "[${spell(s, elem, mut seen, depth + 1)?};$len]",
+        .Tuple { items } => "(${list(s, items, mut seen, depth)?})",
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            // What `std` packs is a matter of the compiler, not of the contract. For the others it does
+            // not matter in which namespace they are.
+            let ours = !info.path.starts_with("std.")
+            let name = if ours { info.name.clone() } else { info.path.clone() }
+            let text = if args.is_empty() { name } else { "$name<${list(s, args, mut seen, depth)?}>" }
+            if seen.contains(def.id) || !ours { return text }
+            seen.push(def.id)
+            match info.shape {
+                .Struct { fields, .. } => "$text{${members(s, fields, mut seen, depth)?}}",
+                .Enum { variants, .. } => {
+                    for v in variants { text = "$text|${v.name}{${members(s, v.fields, mut seen, depth)?}}" }
+                    text
+                },
+                .Refined { refined } => "$text=${spell(s, refined.base, mut seen, depth + 1)?} where ${refined.rule}",
+                _ => text,
+            }
+        },
+        .Param { index } => "#$index",
+        _ => fail std.meta.Refused { field: "", reason: "a contract holds only plain data" },
+    }
+}
+
+priv fn list(s: std.meta.Schema, tys: Vec<std.meta.Ty>, mut seen: Vec<u64>, depth: u64) -> str fails { std.meta.Refused } {
+    let text = ""
+    for t in tys { text = "$text${spell(s, t, mut seen, depth + 1)?}," }
+    text
+}
+
+priv fn members(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut seen: Vec<u64>, depth: u64) -> str fails { std.meta.Refused } {
+    let text = ""
+    for f in fields { text = "$text${f.name} ${spell(s, f.ty, mut seen, depth + 1)?}," }
+    text
+}
+
+priv fn scalar_name(kind: std.meta.Scalar) -> str {
+    match kind {
+        .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64",
+        .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+        .F16 => "f16", .F32 => "f32", .F64 => "f64", .Bool => "bool",
+    }
+}
+
+/// The fingerprint of the events both ways. Two programs talk to each other only when theirs are
+/// the same. Log it to see which side is out of date.
+pub fn fingerprint<Up: Contract, Down: Contract>() -> blood_core.ContentDigest {
+    let up: str = Up.describe()
+    let down: str = Down.describe()
+    blood_core.digest("eventemitter.shared contract 1", std.bytes.of_str("${up.len()} $up $down").view_of())
+}

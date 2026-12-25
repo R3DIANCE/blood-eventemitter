@@ -1,0 +1,99 @@
+namespace chat
+
+struct Guest { peer: eventemitter.shared.Peer, name: str }
+struct Line { link: eventemitter.shared.Link, socket: Socket }
+
+/// Serves until `expected` clients have come and gone, and returns how many events they sent.
+fn serve(port: u16, expected: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let secret = std.sys.Random.bytes(32)?
+    let server: eventemitter.shared.Server<Up, Down> = eventemitter.shared.Server.new(limits(), secret.view_of())
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.write_out("ready\n")?
+    let lines: Vec<Line> = []
+    let guests: Vec<Guest> = []
+    let packet: Vec<u8> = []
+    let bytes = std.bytes.Bytes.new()
+    let left: u64 = 0
+    let said: u64 = 0
+    while left < expected {
+        let time = now()
+        while accept(listener) is .Some(fd) {
+            match server.open(time) {
+                .Some(link) => lines.push(Line { link, socket: Socket.new(move fd) }),
+                .None => std.sys.Net.close_quiet(move fd),
+            }
+        }
+        // What arrived.
+        let i: u64 = 0
+        while i < lines.len() {
+            let link = lines[i].link
+            let alive = lines[i].socket.fill(mut bytes)
+            while alive {
+                match try { lines[i].socket.stream.next()? } catch { Malformed { .. } => { alive = false; .None } } {
+                    .Some(p) => alive = server.receive(link, p, time),
+                    .None => break,
+                }
+            }
+            if alive { i += 1; continue }
+            server.close(link, time)
+            drop_line(mut lines, i)
+        }
+        server.tick(time)
+        // What it means.
+        while server.next() is .Some(got) {
+            match got {
+                .Event { from, event: .Enter { name }, .. } => {
+                    guests.push(Guest { peer: from, name })
+                    server.join(from, ROOM)
+                    server.set_level(from, 1)
+                },
+                .Event { from, event: .Say { text }, .. } => {
+                    said += 1
+                    if guests.find_index({ g => g.peer == from }) is .Some(k) {
+                        server.send(.Room(ROOM), .Said { who: guests[k].name.clone(), text })
+                    }
+                },
+                .Event { event: .HowMany, ask: .Some(ask), .. } => { let _ = server.reply(ask, .Here(server.members(ROOM).len())) },
+                .Left { peer, .. } => {
+                    guests.retain { g => g.peer != peer }
+                    left += 1
+                },
+                _ => (),
+            }
+        }
+        // What goes out.
+        while server.ready() is .Some(link) {
+            let Option.Some(k) = lines.find_index({ l => l.link == link }) else { continue }
+            loop {
+                match server.write(link, time, mut packet) {
+                    .Send => eventemitter.shared.put_in_stream(packet.view_of(), mut lines[k].socket.out),
+                    .Wait => break,
+                    .Close => {
+                        lines[k].socket.flush()
+                        drop_line(mut lines, k)
+                        break
+                    },
+                }
+            }
+        }
+        for k in 0..lines.len() { lines[k].socket.flush() }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    for line in move lines {
+        let Line { socket, .. } = move line
+        socket.close()
+    }
+    said
+}
+
+fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn drop_line(mut lines: Vec<Line>, i: u64) needs { std.sys.Net } {
+    let line = try { lines.swap_remove(i)? } catch { NotFound { .. } => return }
+    let Line { socket, .. } = move line
+    socket.close()
+}

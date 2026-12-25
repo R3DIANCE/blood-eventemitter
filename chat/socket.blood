@@ -1,0 +1,41 @@
+/// A TCP connection that never waits, and the packets in it.
+namespace chat
+
+struct Socket {
+    fd: std.os.Fd,
+    stream: eventemitter.shared.Stream,
+    /// Bytes that did not fit into the socket yet.
+    out: std.bytes.Bytes,
+    gone: u64,
+}
+
+fn Socket.new(move fd: std.os.Fd) -> Socket {
+    Socket { fd: move fd, stream: eventemitter.shared.Stream.new(limits().packet), out: std.bytes.Bytes.new(), gone: 0 }
+}
+
+/// Reads what is there. `false` when the connection is over.
+fn Socket.fill(mut s: Socket, mut bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    bytes.clear()
+    let n = try { std.sys.Net.recv(s.fd, mut bytes)? } catch { std.sys.IoError { kind, .. } => return kind is .WouldBlock }
+    if n == 0 { return false }
+    s.stream.push(bytes.view_of())
+    true
+}
+
+/// Writes as much as the socket takes. `false` when the connection is over.
+fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } {
+    while s.gone < s.out.len() {
+        s.gone += try { std.sys.Net.send_from(s.fd, s.out, s.gone)? } catch { std.sys.IoError { kind, .. } => return kind is .WouldBlock }
+    }
+    s.out.clear()
+    s.gone = 0
+    true
+}
+
+/// Milliseconds since some moment in the past.
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn Socket.close(move s: Socket) needs { std.sys.Net } {
+    let Socket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}

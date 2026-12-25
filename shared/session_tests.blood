@@ -1,0 +1,733 @@
+/// Sessions over a connection in memory: delivery, rooms, requests, limits and hostile clients.
+namespace eventemitter.shared
+
+@derive(bind.Pack, Contract, Eq, Show)
+priv enum Down {
+    Told { from: u64, text: str },
+    @Contract(delivery: .Latest)
+    At { @Contract(key: true) who: u32, x: i32 },
+    @Contract(delivery: .Loose)
+    Bang(u32),
+    Sum(u64),
+    AreYouThere,
+    @Contract(delivery: .Latest)
+    Weather(i32),
+}
+
+@derive(bind.Pack, Contract, Eq, Show)
+priv enum Do {
+    Say { text: str },
+    @Contract(delivery: .Latest)
+    Go { x: i32 },
+    @Contract(delivery: .Loose)
+    Ping(u32),
+    Add { a: u64, b: u64 },
+    @Contract(level: 1)
+    Erase,
+    IAm,
+}
+
+priv fn secret() -> [u8; 4] { [1, 2, 3, 4] }
+
+/// A server and clients, each with its connection.
+priv struct World {
+    server: Server<Do, Down>,
+    clients: Vec<Client<Do, Down>>,
+    links: Vec<Link>,
+    peers: Vec<Peer>,
+    now: u64 = 1000,
+    packet: Vec<u8> = [],
+}
+
+priv fn world(n: u64, limits: Limits) -> World {
+    let key = secret()
+    let w = World { server: Server.new(limits, key[..]), clients: [], links: [], peers: [] }
+    for i in 0..n {
+        w.clients.push(Client.new(limits))
+        w.links.push(Link { at: 0, turn: 0 })
+        w.connect(i)
+        while w.server.next() is .Some(got) { if got is .Opened { peer, .. } { w.peers.push(peer) } }
+        let _ = w.heard(i)
+    }
+    w
+}
+
+priv fn World.connect(mut w: World, i: u64) {
+    w.links[i] = w.server.open(w.now) ?? Link { at: 0, turn: 0 }
+    w.clients[i].open(w.now)
+    let _ = w.carry(i)
+}
+
+priv fn World.carry(mut w: World, i: u64) -> bool {
+    let link = w.links[i]
+    carry(mut w.server, link, mut w.clients[i], w.now)
+}
+
+/// All that client `i` has got, as text.
+priv fn World.heard(mut w: World, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    while w.clients[i].next() is .Some(got) { out.push(name_down(got)) }
+    out
+}
+
+priv fn World.server_heard(mut w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    while w.server.next() is .Some(got) { out.push(name_up(got)) }
+    out
+}
+
+priv fn name_down(got: Got<Down>) -> str {
+    match got {
+        .Opened { resumed, lost, .. } => "opened $resumed $lost",
+        .Event { event, ask, .. } => if ask is .Some(_) { "asked ${down(event)}" } else { down(event) },
+        .Reply { event, .. } => "reply ${down(event)}",
+        .Unanswered { .. } => "unanswered",
+        .Away { .. } => "away",
+        .Left { why, .. } => "left ${code_of(why)}",
+    }
+}
+
+priv fn down(e: Down) -> str {
+    match e {
+        .Told { text, .. } => "told $text",
+        .At { who, x } => "at $who $x",
+        .Bang(n) => "bang $n",
+        .Sum(n) => "sum $n",
+        .AreYouThere => "there?",
+        .Weather(n) => "weather $n",
+    }
+}
+
+priv fn name_up(got: Got<Do>) -> str {
+    match got {
+        .Opened { resumed, .. } => "opened $resumed",
+        .Event { event, ask, .. } => if ask is .Some(_) { "asked ${up(event)}" } else { up(event) },
+        .Reply { event, .. } => "reply ${up(event)}",
+        .Unanswered { .. } => "unanswered",
+        .Away { .. } => "away",
+        .Left { why, .. } => "left ${code_of(why)}",
+    }
+}
+
+priv fn up(e: Do) -> str {
+    match e {
+        .Say { text } => "say $text",
+        .Go { x } => "go $x",
+        .Ping(n) => "ping $n",
+        .Add { a, b } => "add $a $b",
+        .Erase => "erase",
+        .IAm => "i am",
+    }
+}
+
+test "session: events go both ways in order" {
+    let w = world(2, Limits {})
+    assert w.server.len() == 2 && w.clients[0].is_open()
+    let sent = w.clients[0].send(.Say { text: "a" })
+    w.clients[0].send(.Say { text: "b" })
+    assert sent is .Some(s) && !w.clients[0].arrived(s)
+    assert w.carry(0)
+    assert w.server_heard() == ["say a", "say b"]
+    // The confirmation waits for a moment to travel with something else.
+    w.now += 100
+    w.server.tick(w.now)
+    w.carry(0)
+    assert sent is .Some(s) && w.clients[0].arrived(s) && w.clients[0].unconfirmed() == 0
+
+    assert w.server.send(.One(w.peers[1]), .Told { from: 1, text: "x" }) == 1
+    assert w.server.send(.All, .Sum(5)) == 2
+    assert w.server.send(.AllBut(w.peers[0]), .Sum(6)) == 1
+    w.carry(0)
+    w.carry(1)
+    assert w.heard(0) == ["sum 5"] && w.heard(1) == ["told x", "sum 5", "sum 6"]
+}
+
+test "session: the server knows the sender" {
+    let w = world(2, Limits {})
+    w.clients[1].send(.IAm)
+    w.carry(1)
+    assert w.server.next() is .Some(.Event { from, .. }) && from == w.peers[1]
+}
+
+test "session: nothing is passed on by itself" {
+    let w = world(2, Limits {})
+    w.clients[0].send(.Say { text: "a" })
+    w.carry(0)
+    w.carry(1)
+    assert w.heard(1).is_empty() && w.heard(0).is_empty()
+}
+
+test "session: rooms" {
+    let w = world(3, Limits { rooms: 2 })
+    assert w.server.join(w.peers[0], 7) && w.server.join(w.peers[1], 7) && !w.server.join(w.peers[1], 7)
+    assert w.server.join(w.peers[1], 8) && !w.server.join(w.peers[1], 9)
+    assert w.server.members(7) == [w.peers[0], w.peers[1]] && w.server.is_in(w.peers[0], 7) && !w.server.is_in(w.peers[2], 7)
+    assert w.server.send(.Room(7), .Sum(1)) == 2
+    assert w.server.send(.RoomBut { room: 7, but: w.peers[0] }, .Sum(2)) == 1
+    assert w.server.send(.Room(9), .Sum(3)) == 0
+    for i in 0u64..3 { w.carry(i) }
+    assert w.heard(0) == ["sum 1"] && w.heard(1) == ["sum 1", "sum 2"] && w.heard(2).is_empty()
+    assert w.server.leave(w.peers[0], 7) && !w.server.leave(w.peers[0], 7)
+    assert w.server.kick(w.peers[1])
+    assert w.server.members(7).is_empty() && w.server.load().rooms == 0
+    assert w.server.send_to([w.peers[0], w.peers[1], w.peers[2]], .Sum(4)) == 2
+}
+
+test "session: requests and answers both ways, and none in time" {
+    let w = world(1, Limits { asks: 2 })
+    let ticket = w.clients[0].ask(.Add { a: 2, b: 3 }, w.now, 500)
+    w.carry(0)
+    let .Some(.Event { event: .Add { a, b }, ask: .Some(ask), .. }) = w.server.next() else { assert false; return }
+    assert w.server.reply(ask, .Sum(a + b))
+    w.carry(0)
+    assert w.clients[0].next() is .Some(.Reply { ticket: t, event: .Sum(5), .. }) && ticket == .Some(t)
+
+    assert w.server.ask(w.peers[0], .AreYouThere, w.now, 500) is .Some(_)
+    w.carry(0)
+    let .Some(.Event { ask: .Some(back), .. }) = w.clients[0].next() else { assert false; return }
+    // It answers too late.
+    w.now += 500
+    w.server.tick(w.now)
+    assert w.server_heard() == ["unanswered"]
+    assert w.clients[0].reply(back, .IAm)
+    w.carry(0)
+    assert w.server_heard().is_empty()
+
+    assert w.clients[0].ask(.IAm, w.now, 500) is .Some(_) && w.clients[0].ask(.IAm, w.now, 500) is .Some(_)
+    assert w.clients[0].ask(.IAm, w.now, 500) is .None
+    assert w.server.kick(w.peers[0])
+    w.carry(0)
+    assert w.heard(0) == ["unanswered", "unanswered", "left 0"]
+}
+
+test "session: only the newest of a state, and too many loose events" {
+    let w = world(1, Limits { loose: 4 })
+    for x in 0i32..10 {
+        w.server.send(.All, .At { who: 1, x })
+        w.server.send(.All, .At { who: 2, x: -x })
+    }
+    w.carry(0)
+    assert w.heard(0) == ["at 1 9", "at 2 -9"]
+    for n in 0u32..6 { w.server.send(.All, .Bang(n)) }
+    w.server.send_to([w.peers[0], w.peers[0]], .At { who: 3, x: 1 })
+    w.carry(0)
+    assert w.heard(0) == ["bang 3", "bang 4", "bang 5", "at 3 1"]
+    assert w.server.load().dropped == 3
+    assert w.server.load().events == 0
+}
+
+test "session: a reconnect loses and repeats nothing" {
+    let w = world(1, Limits {})
+    w.clients[0].send(.Say { text: "a" })
+    // This packet is on its way when the connection breaks.
+    let packet: Vec<u8> = []
+    assert w.clients[0].write(w.now, mut packet) == .Send
+    w.server.send(.All, .Sum(1))
+    w.server.close(w.links[0], w.now)
+    w.clients[0].close(w.now)
+    assert !w.server.receive(w.links[0], packet.view_of(), w.now)
+    w.clients[0].send(.Say { text: "b" })
+    assert w.server.send(.All, .Sum(2)) == 1
+    w.connect(0)
+    assert w.server_heard() == ["away", "opened true", "say a", "say b"]
+    assert w.heard(0) == ["away", "opened true 0", "sum 1", "sum 2"]
+    assert w.server.has(w.peers[0]) && w.server.len() == 1
+}
+
+test "session: a client that is gone too long starts anew" {
+    let w = world(1, Limits { keep: 1000 })
+    w.server.join(w.peers[0], 1)
+    w.server.close(w.links[0], w.now)
+    w.clients[0].close(w.now)
+    let sent = w.clients[0].send(.Say { text: "a" })
+    w.now += 1000
+    w.server.tick(w.now)
+    assert w.server_heard() == ["away", "left 1"] && !w.server.has(w.peers[0]) && w.server.load().rooms == 0
+    w.connect(0)
+    assert w.heard(0) == ["away", "opened false 1"] && w.server_heard() == ["opened false"]
+    assert sent is .Some(s) && !w.clients[0].arrived(s)
+    let next = w.clients[0].send(.Say { text: "b" })
+    w.now += 100
+    w.carry(0)
+    w.server.tick(w.now)
+    w.carry(0)
+    assert w.server_heard() == ["say b"]
+    w.now += 100
+    w.server.tick(w.now)
+    w.carry(0)
+    assert next is .Some(n) && w.clients[0].arrived(n)
+}
+
+test "session: a second connection replaces the first" {
+    let w = world(1, Limits {})
+    let old = w.links[0]
+    w.clients[0].close(w.now)
+    w.connect(0)
+    assert w.server_heard() == ["away", "opened true"]
+    assert w.clients[0].is_open()
+    // The first one hears of it and is closed.
+    let packet: Vec<u8> = []
+    assert w.server.write(old, w.now, mut packet) == .Send && w.server.write(old, w.now, mut packet) == .Close
+    assert w.server.load().links == 1 && w.server.len() == 1
+}
+
+test "session: silence ends a connection, signs of life keep it" {
+    let limits = Limits { silence: 900 }
+    let w = world(1, limits)
+    for _ in 0u64..30 {
+        w.now += 100
+        w.server.tick(w.now)
+        assert w.clients[0].tick(w.now)
+        w.carry(0)
+    }
+    assert w.server.len() == 1 && w.server_heard().is_empty()
+    w.now += 900
+    assert !w.clients[0].tick(w.now)
+    w.server.tick(w.now)
+    assert w.server_heard() == ["away"]
+    // One that never says hello.
+    let link = w.server.open(w.now) ?? Link { at: 0, turn: 0 }
+    w.now += 900
+    w.server.tick(w.now)
+    let packet: Vec<u8> = []
+    assert w.server.write(link, w.now, mut packet) == .Send && w.server.write(link, w.now, mut packet) == .Close
+}
+
+test "session: saying goodbye" {
+    let w = world(2, Limits {})
+    w.clients[0].leave()
+    assert w.clients[0].send(.IAm) is .None
+    assert !w.carry(0)
+    assert w.server_heard() == ["left 0"] && w.clients[0].is_over()
+    assert w.server.kick(w.peers[1]) && !w.server.kick(w.peers[1])
+    assert !w.carry(1)
+    assert w.heard(1) == ["left 0"] && w.server.len() == 0
+    // The place is taken by somebody else, and the old number does not reach them.
+    w.clients.push(Client.new(Limits {}))
+    w.links.push(w.links[0])
+    w.connect(2)
+    assert w.server.len() == 1 && w.server.send(.One(w.peers[1]), .Sum(1)) == 0 && !w.server.has(w.peers[0])
+}
+
+test "session: other contracts and versions are refused by name" {
+    let w = world(0, Limits {})
+    let other: Client<Do, Do> = Client.new(Limits {})
+    let link = w.server.open(1) ?? Link { at: 0, turn: 0 }
+    other.open(1)
+    let packet: Vec<u8> = []
+    assert other.write(1, mut packet) == .Send && w.server.receive(link, packet.view_of(), 1)
+    assert w.server.write(link, 1, mut packet) == .Send
+    assert !other.receive(packet.view_of(), 1)
+    assert other.next() is .Some(.Left { why: .OtherContract, .. }) && other.is_over()
+    assert w.server.write(link, 1, mut packet) == .Close
+
+    let link = w.server.open(1) ?? Link { at: 0, turn: 0 }
+    assert w.server.receive(link, [HELLO, 99, 0], 1) && w.server.write(link, 1, mut packet) == .Send
+    assert packet == [REFUSED, code_of(.OtherVersion)]
+    assert w.server.len() == 0 && w.server.next() is .None
+}
+
+test "session: a full server says so" {
+    let w = world(2, Limits { clients: 1 })
+    assert w.clients[0].is_open() && w.clients[1].is_over()
+    let n: u64 = 0
+    while w.server.open(1) is .Some(_) { n += 1; assert n < 100 }
+    assert w.server.len() == 1
+}
+
+test "session: what a client may not send is dropped" {
+    let w = world(1, Limits {})
+    w.clients[0].send(.Erase)
+    w.clients[0].ask(.Erase, w.now, 10)
+    w.carry(0)
+    assert w.server_heard().is_empty() && w.server.load().denied == 2
+    assert w.server.set_level(w.peers[0], 1)
+    w.clients[0].send(.Erase)
+    w.carry(0)
+    assert w.server_heard() == ["erase"]
+    // One that signs in and goes on without waiting.
+    let w = world(1, Limits {})
+    w.clients[0].send(.IAm)
+    w.clients[0].send(.Erase)
+    w.carry(0)
+    assert w.server.next() is .Some(.Event { event: .IAm, .. })
+    w.server.set_level(w.peers[0], 1)
+    w.server.kick(w.peers[0])
+    assert w.server_heard() == ["erase", "left 0"]
+}
+
+test "session: a client that sends too much is out" {
+    let limits = Limits { events_per_second: 100, waiting: 50, bytes_per_second: 10_000 }
+    let w = world(2, limits)
+    let sent: u64 = 0
+    // Twice the limit, in steps of 10 ms.
+    for _ in 0u64..400 {
+        w.now += 10
+        for _ in 0u64..2 { if w.clients[0].send(.IAm) is .Some(_) { sent += 1 } }
+        w.server.tick(w.now)
+        if !w.carry(0) { break }
+    }
+    assert w.clients[0].is_over() && sent > 100 && sent < 400
+    // Half of it is fine.
+    for _ in 0u64..400 {
+        w.now += 20
+        w.clients[1].send(.IAm)
+        w.server.tick(w.now)
+        assert w.carry(1)
+    }
+}
+
+test "session: a client that takes nothing is out, and the others go on" {
+    let w = world(2, Limits { waiting: 10 })
+    for n in 0u64..10 { assert w.server.send(.All, .Sum(n)) == 2; w.carry(1); w.now += 60; w.server.tick(w.now); w.carry(1) }
+    assert w.server.send(.All, .Sum(10)) == 1 && w.server.len() == 1
+    w.carry(1)
+    assert w.heard(1).len() == 11
+    assert !w.carry(0) && w.heard(0) == ["left 2"]
+    assert w.server.send(.One(w.peers[1]), .Told { from: 0, text: "x".repeat(20_000) }) == 0 && w.server.len() == 1
+}
+
+/// Sends raw bytes as a client that has said hello.
+priv fn World.raw(mut w: World, i: u64, bytes: [u8]) {
+    assert w.server.receive(w.links[i], bytes, w.now)
+}
+
+test "session: malformed packets end a session without harm" {
+    // Data without a number, a confirmation of what was never sent, a message longer than its
+    // packet, no such event, an event with bytes to spare, one too late, a wrong way to travel,
+    // text that is not UTF-8, unknown packets and nothing at all.
+    let bad: Vec<Vec<u8>> = [
+        [DATA], [DATA, 5], [DATA | HAS_SURE, 0, 0, 200], [DATA | HAS_SURE, 0, 0, 4, 77], [DATA | HAS_SURE, 0, 0, 8, 5, 0],
+        [DATA | HAS_SURE, 0, 3, 4, 5], [DATA | HAS_SURE, 0, 0, 8, 1, 2], [DATA | HAS_LOOSE, 0, 0, 7, 5],
+        [DATA | HAS_SURE, 0, 0, 12, 0, 1, 255], [DATA, 0, 4, 5], [77], [WELCOME, 1, 0], [], [DATA | HAS_SURE, 0, 0, 0],
+    ]
+    for i in 0..bad.len() {
+        let w = world(1, Limits {})
+        w.raw(0, bad[i].view_of())
+        assert w.server_heard() == ["left 4"] && w.server.len() == 0
+        w.carry(0)
+        assert w.heard(0) == ["left 4"]
+    }
+}
+
+test "session: a hello from somebody else does not open a session" {
+    let w = world(1, Limits {})
+    for i in 0u64..3 {
+        // The right place with the wrong secret, or a place that does not exist.
+        let pass = if i == 0 { Pass { seat: 0, turn: 1, a: 1, b: 2 } } else { Pass { seat: 5, turn: 1, a: 1, b: 2 } }
+        let packet: Vec<u8> = []
+        put_packet(mut packet, HELLO, Hello { contract: fingerprint<Do, Down>(), pass: .Some(pass), have: 0 })
+        if i == 2 { packet.truncate(9) }
+        let link = w.server.open(w.now) ?? Link { at: 0, turn: 0 }
+        w.server.receive(link, packet.view_of(), w.now)
+        assert w.server.len() == std.num.min(i + 2, 3)
+    }
+    assert w.clients[0].is_open()
+    w.clients[0].send(.IAm)
+    assert w.carry(0)
+}
+
+@derive(bind.Pack, Contract)
+priv enum Greedy {
+    Many(Vec<Empty>),
+    Wide(Vec<Option<Large>>),
+    Text(str),
+    Deep(Nest),
+}
+
+@derive(bind.Pack)
+priv struct Empty {}
+
+@derive(bind.Pack)
+priv struct Large { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 }
+
+@derive(bind.Pack)
+priv enum Nest { End, More(Vec<Nest>) }
+
+test "session: a few bytes cannot cause much work or memory" {
+    let server: Server<Greedy, Down> = Server.new(Limits {}, [1])
+    let nest: Vec<u8> = [DATA | HAS_SURE, 0, 0]
+    bind.Pack.pack(4000u64 << 2, mut nest.items)
+    nest.push(3)
+    for _ in 0u64..3999 { nest.push(1) }
+    let bad: Vec<Vec<u8>> = [
+        [DATA | HAS_SURE, 0, 0, 16, 0, 160, 194, 30], [DATA | HAS_SURE, 0, 0, 24, 1, 255, 255, 255, 255, 1],
+        [DATA | HAS_SURE, 0, 0, 24, 2, 255, 255, 255, 255, 1], move nest,
+    ]
+    for b in bad {
+        let link = server.open(1) ?? Link { at: 0, turn: 0 }
+        let hello: Vec<u8> = []
+        put_packet(mut hello, HELLO, Hello { contract: fingerprint<Greedy, Down>(), pass: .None, have: 0 })
+        server.receive(link, hello.view_of(), 1)
+        while server.next() is .Some(_) {}
+        let before = std.perf.heap_allocs()
+        server.receive(link, b.view_of(), 1)
+        assert std.perf.heap_allocs() - before < 1000
+        assert server.next() is .Some(.Left { why: .Malformed, .. })
+    }
+}
+
+test "Stream: finds packets however the bytes are cut" {
+    let bytes = std.bytes.Bytes.new()
+    for n in 0u64..50 { put_in_stream(Vec.filled(n * 7 % 90, n.to_u8()).view_of(), mut bytes) }
+    for cut in [1u64, 2, 3, 5, 64, 1000, 10_000] {
+        let s = Stream.new(100)
+        let n: u64 = 0
+        let at: u64 = 0
+        while at < bytes.len() {
+            let to = std.num.min(at + cut, bytes.len())
+            s.push(bytes.view_of()[at..to])
+            at = to
+            while s.next()? is .Some(p) {
+                assert p.len() == n * 7 % 90 && (p.is_empty() || p[0] == n.to_u8())
+                n += 1
+            }
+        }
+        assert n == 50
+    }
+    let s = Stream.new(100)
+    s.push([101, 0, 0, 0])
+    assert try { s.next()?; false } catch { Malformed { .. } => true }
+}
+
+test "Backoff: doubles up to its limit" {
+    let b = Backoff.new(100, 1000, 7)
+    let full = [100u32, 200, 400, 800, 1000, 1000]
+    for f in full { let n = b.next(); assert n >= f / 2 && n <= f }
+    for _ in 0u64..100 { assert b.next() >= 500 }
+    b.reset()
+    assert b.next() <= 100
+}
+
+test "session: states of different kinds and keys do not replace each other" {
+    let w = world(1, Limits {})
+    // 3 and 1134903173 have the same mark.
+    assert mark_of(1, 3) == mark_of(1, 1134903173)
+    for who in [3u32, 1134903173] { w.server.send(.All, .At { who, x: 1 }) }
+    w.server.send(.All, .Weather(1))
+    w.server.send(.All, .At { who: 0, x: 1 })
+    w.server.send(.All, .Weather(2))
+    w.carry(0)
+    assert w.heard(0) == ["at 3 1", "at 1134903173 1", "weather 2", "at 0 1"]
+}
+
+test "session: a limit for the bytes that wait" {
+    let w = world(1, Limits { waiting_bytes: 100 })
+    let text = "x".repeat(40)
+    for _ in 0u64..10 {
+        assert w.clients[0].send(.Say { text: text.clone() }) is .Some(_) && w.clients[0].send(.Say { text: text.clone() }) is .Some(_)
+        assert w.clients[0].send(.Say { text: text.clone() }) is .None
+        w.carry(0)
+        w.now += 100
+        w.server.tick(w.now)
+        w.carry(0)
+    }
+    assert w.server_heard().len() == 20 && w.clients[0].store.slots.len() - w.clients[0].store.free.len() == 0
+}
+
+test "session: a client that sends too many bytes is out" {
+    let w = world(1, Limits { bytes_per_second: 1000, waiting_bytes: 1000 })
+    let text = "x".repeat(400)
+    let n: u64 = 0
+    while w.clients[0].send(.Say { text: text.clone() }) is .Some(_) && w.carry(0) {
+        n += 1
+        w.now += 100
+        w.server.tick(w.now)
+        w.carry(0)
+        assert n < 100
+    }
+    // 2,000 at once and 100 more each time.
+    assert n >= 5 && n <= 8 && w.server.len() == 0
+}
+
+test "session: packets that are too long are refused both ways" {
+    // Nothing else is wrong with them.
+    for n in [148u64, 149] {
+        let to_server: Vec<u8> = [DATA | HAS_SURE, 0, 0]
+        let to_client: Vec<u8> = [DATA | HAS_SURE, 0, 0]
+        for _ in 0..n {
+            to_server.append_copy([4, 5])
+            to_client.append_copy([4, 4])
+        }
+        let w = world(1, Limits { packet: 300 })
+        w.raw(0, to_server.view_of())
+        assert w.server_heard().len() == (if n == 148 { 148 } else { 1 }) && w.server.len() == (if n == 148 { 1 } else { 0 })
+        let w = world(1, Limits { packet: 300 })
+        assert w.clients[0].receive(to_client.view_of(), w.now) == (n == 148)
+    }
+    // The largest event fits, one byte more does not.
+    let w = world(1, Limits { packet: 300 })
+    let text = "x".repeat(300 - HEAD - 3)
+    let short = "x".repeat(300 - HEAD - 4)
+    assert w.clients[0].send(.Say { text: text.clone() }) is .Some(_) && w.clients[0].send(.Say { text: "$text+" }) is .None
+    assert w.server.ask(w.peers[0], .Told { from: 0, text: short.clone() }, w.now, 100) is .Some(_)
+    assert w.server.ask(w.peers[0], .Told { from: 0, text: "$short+" }, w.now, 100) is .None
+    assert w.clients[0].ask(.Say { text: "$text+" }, w.now, 100) is .None
+    assert w.server.seats[0].lane.asks.len() == 1 && w.clients[0].lane.asks.is_empty()
+    assert w.carry(0) && w.server_heard().len() == 1 && w.heard(0).len() == 1
+}
+
+test "session: old connections and places do not reach new ones" {
+    let w = world(1, Limits {})
+    let packet: Vec<u8> = []
+    w.server.set_level(w.peers[0], 1)
+    let old = w.links[0]
+    w.clients[0].leave()
+    w.carry(0)
+    let bytes = w.server.load().bytes
+    for _ in 0u64..50 {
+        w.clients[0] = Client.new(Limits {})
+        w.connect(0)
+        while w.server.ready() is .Some(_) {}
+        assert w.links[0] != old && !w.server.receive(old, [DATA, 0], w.now) && w.server.write(old, w.now, mut packet) == .Close
+        w.server.close(old, w.now)
+        assert w.server.len() == 1
+        w.clients[0].send(.Erase)
+        assert w.carry(0)
+        w.server_heard()
+        w.clients[0].leave()
+        w.carry(0)
+    }
+    assert w.server.load().denied == 50 && w.server.links.len() <= 2 && w.server.seats.len() == 1
+    assert w.server.load().bytes < bytes + 1000
+}
+
+test "session: nothing is kept of what cannot be sent" {
+    let w = world(2, Limits { waiting: 2 })
+    // To the same client twice, and one too many each time.
+    assert w.server.send_to([w.peers[0], w.peers[0], w.peers[0], w.peers[0]], .Sum(1)) == 2
+    assert w.server.len() == 1 && w.server.load().events == 0
+    w.server.close(w.links[1], w.now)
+    w.server.send(.All, .Bang(1))
+    assert w.server.load().events == 0
+    // The newest state is worth keeping for a client that is away.
+    w.server.send(.All, .Weather(1))
+    w.server.send(.All, .Weather(2))
+    assert w.server.load().events == 1
+    w.clients[1].close(w.now)
+    w.connect(1)
+    assert w.heard(1) == ["away", "opened true 0", "weather 2"]
+    for _ in 0u64..5 { w.clients[1].send(.IAm) }
+    assert w.clients[1].store.slots.len() - w.clients[1].store.free.len() == 2
+}
+
+test "session: tickets of a lost session do not come again" {
+    let w = world(1, Limits { keep: 10 })
+    let first = w.clients[0].ask(.IAm, w.now, 10_000)
+    w.clients[0].close(w.now)
+    w.server.close(w.links[0], w.now)
+    w.now += 10
+    w.server.tick(w.now)
+    w.connect(0)
+    assert w.heard(0) == ["away", "unanswered", "opened false 1"]
+    assert first is .Some(_) && w.clients[0].ask(.IAm, w.now, 10) != first
+}
+
+test "lane: numbers of loose events" {
+    let l = lane_new(Limits {}, 0)
+    assert lane_is_fresh(mut l, 0) && !lane_is_fresh(mut l, 0) && lane_is_fresh(mut l, 100) && !lane_is_fresh(mut l, 100)
+    assert !lane_is_fresh(mut l, 36) && lane_is_fresh(mut l, 37) && !lane_is_fresh(mut l, 37) && lane_is_fresh(mut l, 99)
+    // An older state is dropped only when a newer one of the same kind and key was there.
+    assert lane_is_latest(mut l, 1, 5, 98) && !lane_is_latest(mut l, 1, 5, 97) && lane_is_latest(mut l, 1, 6, 96) && lane_is_latest(mut l, 2, 5, 95)
+}
+
+test "lane: sends again later and later, and confirms after a moment" {
+    let limits = Limits { unreliable: true, resend: 100, silence: 1_000_000 }
+    let store = store_new()
+    let l = lane_new(limits, 0)
+    let out: Vec<u8> = []
+    let slot = store_put(mut store, Down.Sum(1), PLAIN, 0, 100) ?? 0
+    assert lane_push_sure(mut l, slot, 3, limits)
+    let now: u64 = 10
+    for wait in [100u64, 200, 400, 800, 800] {
+        assert lane_write(mut l, mut store, now, limits, mut out) && !lane_write(mut l, mut store, now, limits, mut out)
+        assert !lane_retry(mut l, now + wait - 1, limits) && lane_retry(mut l, now + wait, limits)
+        now += wait
+    }
+    // The confirmation overtakes the repetition.
+    assert lane_confirm(mut l, mut store, 1, now, limits) && !lane_write(mut l, mut store, now, limits, mut out)
+    let slot = store_put(mut store, Down.Sum(1), PLAIN, 0, 100) ?? 0
+    assert lane_push_sure(mut l, slot, 3, limits) && lane_write(mut l, mut store, now, limits, mut out)
+    assert !lane_retry(mut l, now + 99, limits) && lane_retry(mut l, now + 100, limits)
+
+    let l = lane_new(limits, 0)
+    let inbox: std.VecDeque<Arrived<Down>> = std.VecDeque.new()
+    for n in 0u8..3 {
+        assert lane_take(mut l, mut store, [DATA | HAS_SURE, 0, n, 8, 3, 1], 100 + n.to_u64() * 40, limits, SERVER, false, mut inbox) == .Fine
+    }
+    assert !lane_due(l, 149, limits) && lane_due(l, 150, limits)
+}
+
+test "session: many events are spread over packets of the right size" {
+    let w = world(1, Limits { packet: 300 })
+    let packet: Vec<u8> = []
+    for _ in 0u64..200 { w.server.send(.All, .Told { from: 1, text: "12345678" }); w.server.send(.All, .Bang(70_000)) }
+    let n: u64 = 0
+    while w.server.write(w.links[0], w.now, mut packet) == .Send {
+        assert packet.len() > 0 && packet.len() <= 300 && w.clients[0].receive(packet.view_of(), w.now)
+        n += 1
+    }
+    assert w.heard(0).len() == 400 && n > 10 && n < 14
+}
+
+test "session: connections that end before they were served leave nothing behind" {
+    let w = world(0, Limits {})
+    let last: Option<Link> = .None
+    for _ in 0u64..20 {
+        let link = w.server.open(1) ?? Link { at: 0, turn: 0 }
+        if last is .Some(l) { assert l.at == link.at && !w.server.receive(l, [77], 1) }
+        w.raw_to(link, [77])
+        w.server.close(link, 1)
+        assert w.server.ready() is .None
+        last = .Some(link)
+    }
+    assert w.server.links.len() == 1 && w.server.load().links == 0
+}
+
+priv fn World.raw_to(mut w: World, link: Link, bytes: [u8]) { assert w.server.receive(link, bytes, w.now) }
+
+test "session: once warm, events cost no allocation" {
+    let w = world(20, Limits {})
+    let before: u64 = 0
+    for round in 0u64..200 {
+        if round == 150 { before = std.perf.heap_allocs() }
+        w.server.send(.All, .Sum(round))
+        w.server.send(.All, .At { who: 1, x: 5 })
+        for i in 0u64..20 {
+            w.clients[i].send(.Add { a: round, b: i })
+            w.clients[i].send(.Go { x: 1 })
+        }
+        w.now += 20
+        w.server.tick(w.now)
+        // `carry` makes a buffer for each call, so this does its work with one.
+        for i in 0u64..20 { w.move_packets(i) }
+    }
+    assert std.perf.heap_allocs() - before == 50
+    assert w.server.len() == 20
+}
+
+/// Like `carry` with one buffer for each round, and it takes everything out.
+priv fn World.move_packets(mut w: World, i: u64) {
+    if i == 0 { w.packet = Vec.with_capacity(20_000) }
+    while w.clients[i].write(w.now, mut w.packet) == .Send { w.server.receive(w.links[i], w.packet.view_of(), w.now) }
+    while w.server.write(w.links[i], w.now, mut w.packet) == .Send { w.clients[i].receive(w.packet.view_of(), w.now) }
+    while w.server.next() is .Some(_) {}
+    while w.clients[i].next() is .Some(_) {}
+}
+
+test "session: bytes for each client and for each event" {
+    let n: u64 = 1000
+    let w = world(n, Limits {})
+    for _ in 0u64..100 { w.server.send(.All, .Sum(1)); w.server.send(.All, .Bang(1)) }
+    for i in 0..n { w.carry(i) }
+    w.now += 100
+    for i in 0..n { w.carry(i) }
+    w.server.tick(w.now)
+    for i in 0..n { w.clients[i].tick(w.now); w.carry(i) }
+    assert std.mem.size_of<Seat>() == 328 && std.mem.size_of<LinkRow>() == 32
+    // An event of 2 bytes takes 3, and one packet around them 1 to 4 more.
+    let packet: Vec<u8> = []
+    let w = world(1, Limits {})
+    for _ in 0u64..10 { w.server.send(.All, .Sum(1)) }
+    assert w.server.write(w.links[0], w.now, mut packet) == .Send && packet.len() == 3 + 30
+}

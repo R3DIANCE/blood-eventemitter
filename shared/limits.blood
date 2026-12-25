@@ -1,0 +1,137 @@
+/// What one side accepts from the other, and how long it waits.
+namespace eventemitter.shared
+
+/// Times are in milliseconds. Set only what you need: `eventemitter.shared.Limits { clients: 50 }`.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Whether the connection may lose, repeat or reorder packets, as UDP does. Then what got lost
+    /// is sent again after a while. A connection such as TCP or a WebSocket does that by itself.
+    pub unreliable: bool = false,
+    /// The bytes of a packet, both ways. An event must fit in one with 40 bytes to spare. Both
+    /// sides need the same number. For UDP take 1200.
+    pub packet: u32 = 16_384,
+    /// `Sure` events for one side that it has not confirmed. One more ends its session.
+    pub waiting: u32 = 1024,
+    /// The bytes of those events.
+    pub waiting_bytes: u32 = 1_048_576,
+    /// `Latest` and `Loose` events for one side that wait to be sent. One more drops the oldest.
+    pub loose: u32 = 256,
+    /// Requests to one side that wait for an answer.
+    pub asks: u32 = 64,
+    /// Clients of a server, with those that have lost their connection.
+    pub clients: u32 = 10_000,
+    /// Rooms one client may be in.
+    pub rooms: u32 = 256,
+    /// Events a server takes from one client in a second. More end its session.
+    pub events_per_second: u32 = 1000,
+    /// Bytes a server takes from one client in a second.
+    pub bytes_per_second: u32 = 262_144,
+    /// How long a client may be gone and return without losing anything.
+    pub keep: u32 = 30_000,
+    /// A connection that is silent for so long is given up. A sign of life goes out three times as
+    /// often.
+    pub silence: u32 = 15_000,
+    /// How long to wait for a confirmation before sending again, at first. Only for `unreliable`.
+    pub resend: u32 = 250,
+}
+
+/// The same with numbers that everything works with: a packet that holds a hello, and room for one
+/// of everything.
+priv fn sane(l: Limits) -> Limits {
+    let out = l
+    out.packet = std.num.max(l.packet, 256)
+    out.waiting = std.num.max(l.waiting, 1)
+    out.loose = std.num.max(l.loose, 1)
+    out.clients = std.num.max(l.clients, 1)
+    out.resend = std.num.max(l.resend, 1)
+    out
+}
+
+/// Why a session is over.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// The other side ended it.
+    Ended,
+    /// It did not return in time.
+    Gone,
+    /// It did not take its events fast enough: more than [[Limits]] `waiting` are unconfirmed.
+    TooSlow,
+    /// It sent more than [[Limits]] allow.
+    TooMuch,
+    /// It sent bytes that no peer with this contract sends.
+    Malformed,
+    /// The two programs have different contracts. Compare what [[fingerprint]] gives in both.
+    OtherContract,
+    /// The two programs use versions of this package that do not understand each other.
+    OtherVersion,
+    /// The server has all the clients it may have.
+    Full,
+}
+
+priv fn code_of(w: Why) -> u8 {
+    match w {
+        .Ended => 0, .Gone => 1, .TooSlow => 2, .TooMuch => 3, .Malformed => 4, .OtherContract => 5,
+        .OtherVersion => 6, .Full => 7,
+    }
+}
+
+priv fn why_of(code: u8) -> Why {
+    match code {
+        1 => .Gone, 2 => .TooSlow, 3 => .TooMuch, 4 => .Malformed, 5 => .OtherContract, 6 => .OtherVersion,
+        7 => .Full,
+        _ => .Ended,
+    }
+}
+
+/// One side of a session. A server gives each client a number that it never gives to another one.
+/// For a client, the other side is always [[SERVER]].
+@derive(Copy, Eq, Hash, Show)
+pub struct Peer {
+    priv seat: u32,
+    priv turn: u32,
+}
+
+/// The server, as a client sees it.
+pub const SERVER: Peer = Peer { seat: 0, turn: 0 }
+
+/// A number for a client, for example as the key of a map or to tell clients about each other.
+pub fn Peer.number(p: Peer) -> u64 { (p.turn.to_u64() << 32) | p.seat.to_u64() }
+
+/// A request the other side made. Answer it with `reply`.
+@derive(Copy, Eq, Show)
+pub struct Ask {
+    pub from: Peer,
+    priv id: u32,
+}
+
+/// A request this side made. The answer names it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Ticket { priv id: u32 }
+
+/// What a [[Client]] or a [[Server]] has for you.
+pub enum Got<E> {
+    /// The connection stands. `resumed` is `false` for a new session. `lost` counts the events that
+    /// were on their way in the session before, when that could not be resumed.
+    Opened { peer: Peer, resumed: bool, lost: u64 },
+    /// An event. With an `ask`, the other side waits for a `reply`.
+    Event { from: Peer, event: E, ask: Option<Ask> },
+    /// The answer to a request.
+    Reply { from: Peer, ticket: Ticket, event: E },
+    /// A request had no answer in time. The other side may have seen it all the same.
+    Unanswered { from: Peer, ticket: Ticket },
+    /// The connection broke. What you send now goes out when it is back.
+    Away { peer: Peer },
+    /// The session is over. Nothing comes from this peer any more.
+    Left { peer: Peer, why: Why },
+}
+
+/// What a connection should do next.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    /// Send the packet that was written, and ask again.
+    Send,
+    /// Nothing now.
+    Wait,
+    /// Close the connection.
+    Close,
+}

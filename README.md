@@ -1,12 +1,18 @@
 # blood-eventemitter
 
-Events for [Blood](https://blood-lang.org/): an event emitter, a typed event bus and
-publish/subscribe with wildcard topics, and the parts that go with them, such as queues, debounce,
-replay and derived state.
+Events for [Blood](https://blood-lang.org/), in two packages:
+
+| | |
+|---|---|
+| [eventemitter](eventemitter/README.md) | an event emitter, a typed event bus and publish/subscribe with wildcard topics, with queues, debounce, replay and derived state. No permissions, no dependencies |
+| [eventemitter.shared](shared/README.md) | events that a client and a server share, over any connection: one contract for both, rooms and broadcasts, requests, and nothing lost or repeated after a reconnect |
 
 ```sh
-blood pkg add github:R3DIANCE/blood-eventemitter@v0.1.0 --path eventemitter --name eventemitter
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.0 --path eventemitter --name eventemitter
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.0 --path shared --name eventemitter.shared
 ```
+
+Inside one program:
 
 ```blood
 let app = App {}
@@ -19,12 +25,20 @@ while app.on_login.next(mut walk) is .Some(call) { call(mut app, event) }
 app.on_login.off(greeter)
 ```
 
-| | |
-|---|---|
-| [eventemitter/README.md](eventemitter/README.md) | the guide, with a complete first program |
-| [BENCHMARKS.md](BENCHMARKS.md) | how fast it is, how that was measured, and where a loop by hand is faster |
+Between two:
 
-The package needs no permissions and has no dependencies. `blood test` runs everything.
+```blood
+client.send(.Say { text: "Hello" })                       // on the client
+
+server.send(.Room(LOBBY), .Said { who: "Ada", text })     // on the server
+```
+
+Each guide starts with a complete program. [chat](chat) is a server and a client over TCP.
+[BENCHMARKS.md](BENCHMARKS.md) says how fast it all is, how that was measured, and where a loop by
+hand is faster.
+
+`blood test` runs the tests, and `sh tools/chat.sh PROGRAM` runs the chat as three programs whose
+connections break.
 
 ## Licence
 

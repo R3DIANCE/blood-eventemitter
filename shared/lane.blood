@@ -1,0 +1,388 @@
+/// One side's end of a session: what waits to be sent, what is not confirmed, what has arrived.
+///
+/// `Sure` events are numbered from 0 for as long as the session lives. The other side confirms how
+/// many it has, and until then they stay here. After a reconnect the rest is sent again, and what
+/// arrives twice is dropped by its number. `Loose` and `Latest` events have numbers of their own.
+namespace eventemitter.shared
+
+// The first byte of a packet.
+priv const HELLO: u8 = 1
+priv const WELCOME: u8 = 2
+priv const REFUSED: u8 = 3
+priv const DATA: u8 = 4
+priv const BYE: u8 = 5
+// Marks in the first byte of a `DATA` packet.
+priv const HAS_SURE: u8 = 16
+priv const HAS_LOOSE: u8 = 32
+
+/// Bytes that a packet needs for more than one event: its first byte and three numbers of up to 9
+/// bytes, and the length and number of a request.
+priv const HEAD: u64 = 40
+/// A confirmation waits for so many events or milliseconds, to travel with something else.
+priv const ACK_EVENTS: u32 = 32
+priv const ACK_WAIT: u64 = 50
+/// How many of the last `Latest` events are kept to recognize one that is older than another. The
+/// window of numbers has 64, and what is accepted within it are fewer than twice as many.
+priv const RECENT: u64 = 128
+/// No number gets near this in the life of a session.
+priv const TOP: u64 = 0x4000_0000_0000_0000
+
+@derive(Copy)
+priv struct Recent { key: u64, number: u64, kind: u32 }
+
+@derive(Copy)
+priv struct OpenAsk { until: u64, id: u32 }
+
+priv struct Lane {
+    /// Slots of the unconfirmed events: a ring with a power of two of places, where event `n` is
+    /// at `n % len`.
+    ring: Vec<u32>,
+    /// The first unconfirmed event, the next to send, the one after the last that was ever sent,
+    /// and the one after the last.
+    base: u64,
+    cursor: u64,
+    sent: u64,
+    end: u64,
+    /// Bytes of the unconfirmed events.
+    held: u32,
+    /// Slots of waiting loose events, and what kind and key they have in a few bits.
+    loose: Vec<u32>,
+    marks: Vec<u32>,
+    loose_number: u64,
+    /// The next number to arrive.
+    expected: u64,
+    /// Events that arrived and are not confirmed, and since when.
+    owed: u32,
+    owed_since: u64,
+    /// The loose numbers that have arrived: one more than the highest, and the 64 below it.
+    top: u64,
+    window: u64,
+    recent: Vec<Recent>,
+    recent_at: u64,
+    heard: u64,
+    spoke: u64,
+    /// When to send again what is unconfirmed, 0 for never.
+    again_at: u64,
+    again_wait: u32,
+    /// What is left of the limits for each second.
+    events_left: u32,
+    bytes_left: u32,
+    filled: u64,
+    asks: Vec<OpenAsk>,
+    next_ask: u32,
+}
+
+priv fn lane_new(limits: Limits, now: u64) -> Lane {
+    Lane {
+        ring: [], base: 0, cursor: 0, sent: 0, end: 0, held: 0, loose: [], marks: [], loose_number: 0, expected: 0,
+        owed: 0, owed_since: 0, top: 0, window: 0, recent: [], recent_at: 0, heard: now, spoke: now, again_at: 0,
+        again_wait: limits.resend, events_left: limits.events_per_second.saturating_add(limits.waiting),
+        bytes_left: limits.bytes_per_second.saturating_add(limits.waiting_bytes), filled: now, asks: [], next_ask: 0,
+    }
+}
+
+/// Queues a message. `false`, and nothing happens, when that is one more than the limits allow.
+priv fn lane_push_sure(mut lane: Lane, slot: u32, bytes: u64, limits: Limits) -> bool {
+    let n = lane.end - lane.base
+    if n >= limits.waiting.to_u64() || lane.held.to_u64() + bytes > limits.waiting_bytes.to_u64() { return false }
+    if n == lane.ring.len() { lane_grow(mut lane) }
+    lane.ring[lane.end & (lane.ring.len() - 1)] = slot
+    lane.end += 1
+    lane.held += bytes.to_u32()
+    true
+}
+
+@inline(never)
+priv fn lane_grow(mut lane: Lane) {
+    let old = lane.ring.len()
+    let size = if old == 0 { 4 } else { old * 2 }
+    let ring: Vec<u32> = Vec.filled(size, 0)
+    for n in lane.base..lane.end { ring[n & (size - 1)] = lane.ring[n & (old - 1)] }
+    lane.ring = move ring
+}
+
+/// Queues a message that may get lost. It takes the place of a waiting one with the same kind and
+/// key. When too many wait the oldest is dropped. Returns whether that happened.
+priv fn lane_push_loose(mut lane: Lane, mut store: Store, slot: u32, latest: bool, limits: Limits) -> bool {
+    let i = slot.to_u64()
+    let mark: u32 = 0
+    if latest {
+        let kind = store.slots[i].kind
+        let key = store.slots[i].key
+        mark = mark_of(kind, key)
+        for at in 0..lane.marks.len() {
+            if lane.marks[at] != mark { continue }
+            let other = lane.loose[at]
+            let o = other.to_u64()
+            if store.slots[o].kind != kind || store.slots[o].key != key { continue }
+            lane.loose[at] = slot
+            store_drop(mut store, other, 1)
+            return false
+        }
+    }
+    let full = lane.loose.len() >= limits.loose.to_u64()
+    if full { lane_drop_loose(mut lane, mut store, 1) }
+    lane.loose.push(slot)
+    lane.marks.push(mark)
+    full
+}
+
+/// Never 0, which stands for an event that nothing replaces.
+@overflow(wrap)
+priv fn mark_of(kind: u32, key: u64) -> u32 {
+    let h = (key ^ (kind.to_u64() << 56)) * 0x9e37_79b9_7f4a_7c15
+    (h >> 32).to_u32() | 1
+}
+
+/// Forgets the first `n` waiting loose events.
+priv fn lane_drop_loose(mut lane: Lane, mut store: Store, n: u64) {
+    for i in 0..n { store_drop(mut store, lane.loose[i], 1) }
+    let left = lane.loose.len() - n
+    if left > 0 {
+        lane.loose.copy_within(0, n, left)
+        lane.marks.copy_within(0, n, left)
+    }
+    lane.loose.truncate(left)
+    lane.marks.truncate(left)
+}
+
+/// The other side has all events before number `to`. `false` when it cannot have that many.
+priv fn lane_confirm(mut lane: Lane, mut store: Store, to: u64, now: u64, limits: Limits) -> bool {
+    if to > lane.sent { return false }
+    if to <= lane.base { return true }
+    while lane.base < to {
+        let slot = lane.ring[lane.base & (lane.ring.len() - 1)]
+        lane.held -= store.slots[slot.to_u64()].bytes.len().to_u32()
+        store_drop(mut store, slot, 1)
+        lane.base += 1
+    }
+    lane.cursor = std.num.max(lane.cursor, lane.base)
+    lane.again_wait = limits.resend
+    lane.again_at = if limits.unreliable && lane.base < lane.cursor { now + limits.resend.to_u64() } else { 0 }
+    true
+}
+
+/// Starts to send everything again that is not confirmed.
+priv fn lane_rewind(mut lane: Lane) {
+    lane.cursor = lane.base
+    lane.again_at = 0
+}
+
+/// Drops all that waits to be sent, and returns how many `Sure` events that were.
+priv fn lane_empty(mut lane: Lane, mut store: Store) -> u64 {
+    let n = lane.end - lane.base
+    for i in lane.base..lane.end { store_drop(mut store, lane.ring[i & (lane.ring.len() - 1)], 1) }
+    lane.base = lane.end
+    lane.held = 0
+    lane_drop_loose(mut lane, mut store, lane.loose.len())
+    n
+}
+
+/// Whether there is something to send now.
+priv fn lane_due(lane: Lane, now: u64, limits: Limits) -> bool {
+    lane.cursor < lane.end || !lane.loose.is_empty() || lane.owed >= ACK_EVENTS ||
+        (lane.owed > 0 && now >= lane.owed_since + ACK_WAIT) || now >= lane.spoke + limits.silence.to_u64() / 3
+}
+
+/// Writes one packet, if there is something to send.
+priv fn lane_write(mut lane: Lane, mut store: Store, now: u64, limits: Limits, mut out: Vec<u8>) -> bool {
+    if !lane_due(lane, now, limits) { return false }
+    out.clear()
+    let sure = lane.cursor < lane.end
+    let any_loose = !lane.loose.is_empty()
+    out.push(DATA | (if sure { HAS_SURE } else { 0 }) | (if any_loose { HAS_LOOSE } else { 0 }))
+    bind.Pack.pack(lane.expected, mut out.items)
+    if sure { bind.Pack.pack(lane.cursor, mut out.items) }
+    if any_loose { bind.Pack.pack(lane.loose_number, mut out.items) }
+    let most = limits.packet.to_u64()
+    while lane.cursor < lane.end {
+        let slot = lane.ring[lane.cursor & (lane.ring.len() - 1)].to_u64()
+        if out.len() + store.slots[slot].bytes.len() > most { break }
+        append(mut out, store.slots[slot].bytes.view_of())
+        lane.cursor += 1
+    }
+    if lane.cursor == lane.end && any_loose {
+        let n: u64 = 0
+        while n < lane.loose.len() {
+            let slot = lane.loose[n].to_u64()
+            if out.len() + store.slots[slot].bytes.len() > most { break }
+            append(mut out, store.slots[slot].bytes.view_of())
+            n += 1
+        }
+        lane.loose_number += n
+        lane_drop_loose(mut lane, mut store, n)
+    }
+    lane.sent = std.num.max(lane.sent, lane.cursor)
+    lane.owed = 0
+    lane.spoke = now
+    if limits.unreliable && sure && lane.again_at == 0 { lane.again_at = now + lane.again_wait.to_u64() }
+    true
+}
+
+/// Sends again what has waited too long for a confirmation. Returns whether it does.
+priv fn lane_retry(mut lane: Lane, now: u64, limits: Limits) -> bool {
+    if lane.again_at == 0 || now < lane.again_at { return false }
+    lane_rewind(mut lane)
+    lane.again_wait = std.num.min(lane.again_wait.saturating_mul(2), limits.resend.saturating_mul(8))
+    true
+}
+
+/// Whether a loose event with this number is new and not far too late.
+priv fn lane_is_fresh(mut lane: Lane, number: u64) -> bool {
+    if number >= lane.top {
+        let step = number - lane.top + 1
+        lane.window = if step >= 64 { 1 } else { (lane.window << step) | 1 }
+        lane.top = number + 1
+        return true
+    }
+    let back = lane.top - 1 - number
+    if back >= 64 || ((lane.window >> back) & 1) == 1 { return false }
+    lane.window |= 1u64 << back
+    true
+}
+
+/// Whether no later event of this kind and key has arrived. Remembers this one.
+priv fn lane_is_latest(mut lane: Lane, kind: u32, key: u64, number: u64) -> bool {
+    // Only what arrives out of order can be too late.
+    if number + 1 < lane.top {
+        for r in lane.recent { if r.key == key && r.kind == kind && r.number > number { return false } }
+    }
+    let r = Recent { key, number, kind }
+    if lane.recent.len() < RECENT {
+        lane.recent.push(r)
+    } else {
+        lane.recent[lane.recent_at] = r
+        lane.recent_at = (lane.recent_at + 1) % RECENT
+    }
+    true
+}
+
+/// Takes `bytes` and one packet off the limits for each second. `false` when they are used up.
+priv fn lane_afford(mut lane: Lane, bytes: u64, now: u64, limits: Limits) -> bool {
+    let passed = std.num.min(now - std.num.min(lane.filled, now), 1000)
+    // In steps that are large enough for rounding not to matter.
+    if passed >= 100 {
+        let more_events = passed * limits.events_per_second.to_u64() / 1000
+        let more_bytes = passed * limits.bytes_per_second.to_u64() / 1000
+        let most_events = limits.events_per_second.to_u64() + limits.waiting.to_u64()
+        let most_bytes = limits.bytes_per_second.to_u64() + limits.waiting_bytes.to_u64()
+        lane.events_left = std.num.min(lane.events_left.to_u64() + more_events, std.num.min(most_events, NONE.to_u64())).to_u32()
+        lane.bytes_left = std.num.min(lane.bytes_left.to_u64() + more_bytes, std.num.min(most_bytes, NONE.to_u64())).to_u32()
+        lane.filled = now
+    }
+    if lane.bytes_left.to_u64() < bytes { return false }
+    lane.bytes_left -= bytes.to_u32()
+    true
+}
+
+/// Something for the user, and the level a client needs for it.
+priv struct Arrived<E> { level: u8, got: Got<E> }
+
+/// What a packet did.
+@derive(Copy, Eq)
+priv enum Took {
+    Fine,
+    /// Something is wrong with it, and the session is over.
+    Bad(Why),
+}
+
+/// The work a message may cause when it is read: enough for any honest one, and a small multiple
+/// of its size for one that claims a lot.
+priv fn reader_for(at: u64, n: u64) -> bind.Reader { bind.reader_with_budget(at, 256 + n * 32, 64) }
+
+/// Reads one `DATA` packet into `inbox`. The limits for clients apply when it is `limited`.
+priv fn lane_take<E: Contract + bind.Pack>(mut lane: Lane, mut store: Store, bytes: [u8], now: u64, limits: Limits, from: Peer, limited: bool, mut inbox: std.VecDeque<Arrived<E>>) -> Took {
+    try { lane_take_all(mut lane, mut store, bytes, now, limits, from, limited, mut inbox)? } catch { Malformed { .. } => .Bad(.Malformed) }
+}
+
+priv fn lane_take_all<E: Contract + bind.Pack>(mut lane: Lane, mut store: Store, bytes: [u8], now: u64, limits: Limits, from: Peer, limited: bool, mut inbox: std.VecDeque<Arrived<E>>) -> Took fails { Malformed } {
+    if (bytes[0] & ~(HAS_SURE | HAS_LOOSE)) != DATA { fail Malformed { at: 0 } }
+    let r = reader_for(1, bytes.len())
+    let have = bind.unsigned(bytes, mut r, TOP)?
+    let number: u64 = if (bytes[0] & HAS_SURE) != 0 { bind.unsigned(bytes, mut r, TOP)? } else { 0 }
+    let loose: u64 = if (bytes[0] & HAS_LOOSE) != 0 { bind.unsigned(bytes, mut r, TOP)? } else { 0 }
+    if !lane_confirm(mut lane, mut store, have, now, limits) { fail Malformed { at: 1 } }
+    while r.at < bytes.len() {
+        let start = r.at
+        let head = bind.unsigned(bytes, mut r, TOP)?
+        let form = head & 3
+        let id: u32 = if form == ASK || form == REPLY { bind.Pack.unpack(bytes, mut r)? } else { 0 }
+        let n = head >> 2
+        let at = r.at
+        if n > bytes.len() - at { fail Malformed { at: start } }
+        r.at = at + n
+        if (bytes[0] & (if form == LOOSE { HAS_LOOSE } else { HAS_SURE })) == 0 { fail Malformed { at: start } }
+        let this = if form == LOOSE { loose } else { number }
+        if form == LOOSE {
+            loose += 1
+            if !lane_is_fresh(mut lane, this) { continue }
+        } else {
+            number += 1
+            // It has arrived before.
+            if this < lane.expected { continue }
+            // One before it got lost, so this one has to come again.
+            if this > lane.expected {
+                if limits.unreliable { continue }
+                fail Malformed { at: start }
+            }
+            lane.expected += 1
+            if lane.owed == 0 { lane.owed_since = now }
+            lane.owed += 1
+        }
+        if limited {
+            if lane.events_left == 0 { return .Bad(.TooMuch) }
+            lane.events_left -= 1
+        }
+        // Only this message is visible to what reads it.
+        let body: [u8] = bytes[at..at + n]
+        let inner = reader_for(0, n)
+        let kind = bind.unsigned(body, mut inner, NONE.to_u64())?
+        let .Some(rule) = Contract.rule<E>(kind) else { fail Malformed { at } }
+        if form == LOOSE || form == PLAIN {
+            if (rule.delivery == .Sure) != (form == PLAIN) { fail Malformed { at: start } }
+        }
+        if form == REPLY {
+            // An answer that comes too late, or that nobody asked for.
+            let .Some(i) = lane.asks.find_index({ a => a.id == id }) else { continue }
+            let _ = lane.asks.swap_remove(i) ?? OpenAsk { until: 0, id }
+        }
+        let reader = reader_for(0, n)
+        let event: E = bind.Pack.unpack(body, mut reader)?
+        bind.finished(body, reader)?
+        if form == LOOSE && rule.delivery == .Latest && limits.unreliable {
+            if !lane_is_latest(mut lane, kind.to_u32(), Contract.key(event), this) { continue }
+        }
+        let level = if form == REPLY { 0 } else { rule.level }
+        inbox.push_back(Arrived { level, got: match form {
+            1 => .Event { from, event, ask: .Some(Ask { from, id }) },
+            2 => .Reply { from, ticket: Ticket { id }, event },
+            _ => .Event { from, event, ask: .None },
+        } })
+    }
+    .Fine
+}
+
+/// Remembers a request and returns its number, or `.None` when too many are open.
+priv fn lane_open_ask(mut lane: Lane, until: u64, limits: Limits) -> Option<u32> {
+    if lane.asks.len() >= limits.asks.to_u64() { return .None }
+    let id = lane.next_ask
+    lane.next_ask = lane.next_ask.wrapping_add(1)
+    lane.asks.push(OpenAsk { until, id })
+    .Some(id)
+}
+
+/// Reports the requests that have waited until `now`.
+priv fn lane_expire_asks<E>(mut lane: Lane, now: u64, from: Peer, mut inbox: std.VecDeque<Arrived<E>>) {
+    let i: u64 = 0
+    while i < lane.asks.len() {
+        if lane.asks[i].until > now { i += 1; continue }
+        let a = lane.asks.swap_remove(i) ?? OpenAsk { until: 0, id: 0 }
+        inbox.push_back(Arrived { level: 0, got: .Unanswered { from, ticket: Ticket { id: a.id } } })
+    }
+}
+
+/// The bytes a lane has allocated.
+priv fn lane_bytes(lane: Lane) -> u64 {
+    (lane.ring.cap() + lane.loose.cap() + lane.marks.cap()) * 4 + lane.recent.cap() * std.mem.size_of<Recent>() +
+        lane.asks.cap() * std.mem.size_of<OpenAsk>()
+}

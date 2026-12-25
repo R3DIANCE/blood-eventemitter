@@ -1,0 +1,41 @@
+namespace eventemitter.shared
+
+@derive(bind.Pack, Eq, Show)
+priv struct Spot { x: i32, tag: Option<str> }
+
+@derive(bind.Pack, Eq, Show)
+priv enum Mood { Good, Bad(u8) }
+
+@derive(bind.Pack, Contract, Eq, Show)
+priv enum Up {
+    Say { text: str, at: Vec<Spot> },
+    @Contract(delivery: .Latest)
+    Moved { @Contract(key: true) id: u32, x: f32 },
+    @Contract(delivery: .Loose, level: 2)
+    Wave(Mood),
+    Quit,
+}
+
+test "contract: describes, rules and keys" {
+    let d: str = Up.describe()
+    assert d == "Say:Sure:0(text str,at std.Vec<Spot{x i32,tag std.Option<str,>,},>,)Moved:Latest:0(id! u32,x f32,)Wave:Loose:2(0 Mood|Good{}|Bad{0 u8,},)Quit:Sure:0()"
+    assert Contract.key(Up.Moved { id: 7, x: 1.0 }) == 7 && Contract.key(Up.Quit) == 0
+    assert Up.rule(2) == .Some(Rule { delivery: .Loose, level: 2 }) && Up.rule(4) is .None
+}
+
+/// Like `Up`, but one number has another type.
+@derive(bind.Pack, Contract)
+priv enum Newer {
+    Say { text: str, at: Vec<Spot> },
+    @Contract(delivery: .Latest)
+    Moved { @Contract(key: true) id: u32, x: f64 },
+    @Contract(delivery: .Loose, level: 2)
+    Wave(Mood),
+    Quit,
+}
+
+test "contract: the fingerprint tells contracts and directions apart" {
+    assert fingerprint<Up, Down>() == fingerprint<Up, Down>()
+    assert fingerprint<Up, Down>() != fingerprint<Newer, Down>()
+    assert fingerprint<Up, Down>() != fingerprint<Down, Up>()
+}
