@@ -6,7 +6,7 @@ and derived state. The design is the observer pattern: something happens, and ev
 subscribed is called.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.0 --path eventemitter --name eventemitter
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.1 --path eventemitter --name eventemitter
 ```
 
 ```blood

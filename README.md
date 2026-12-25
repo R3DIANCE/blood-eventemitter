@@ -8,8 +8,8 @@ Events for [Blood](https://blood-lang.org/), in two packages:
 | [eventemitter.shared](shared/README.md) | events that a client and a server share, over any connection: one contract for both, rooms and broadcasts, requests, and nothing lost or repeated after a reconnect |
 
 ```sh
-blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.0 --path eventemitter --name eventemitter
-blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.0 --path shared --name eventemitter.shared
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.1 --path eventemitter --name eventemitter
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.1 --path shared --name eventemitter.shared
 ```
 
 Inside one program:
@@ -33,7 +33,7 @@ client.send(.Say { text: "Hello" })                       // on the client
 server.send(.Room(LOBBY), .Said { who: "Ada", text })     // on the server
 ```
 
-Each guide starts with a complete program. [chat](chat) is a server and a client over TCP.
+Each guide starts with a complete program. [chat](examples/chat) is a server and a client over TCP.
 [BENCHMARKS.md](BENCHMARKS.md) says how fast it all is, how that was measured, and where a loop by
 hand is faster.
 

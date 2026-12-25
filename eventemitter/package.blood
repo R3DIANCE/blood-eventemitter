@@ -3,7 +3,7 @@
 /// host access and allocation-free once warm.
 Package {
     name: "eventemitter"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     test_caps: [.Scheduler]
     // Benchmarks read a clock. Beside the tests, they stay out of the projects that add this.

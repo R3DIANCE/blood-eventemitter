@@ -6,7 +6,7 @@ breaks and comes back. It works over any connection, because it never opens one:
 to send, and you hand it the bytes that arrived.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.0 --path shared --name eventemitter.shared
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.1 --path shared --name eventemitter.shared
 ```
 
 ```blood
@@ -81,7 +81,7 @@ Ada: Hello
 
 The package needs no permissions (`caps: []`); the program above needs `.Stdio` and `.Random`. Its one
 dependency is Blood's own `blood_core`. A chat over TCP with two separate programs is in
-[chat](https://github.com/R3DIANCE/blood-eventemitter/tree/main/chat).
+[chat](https://github.com/R3DIANCE/blood-eventemitter/tree/main/examples/chat).
 
 ## The contract
 

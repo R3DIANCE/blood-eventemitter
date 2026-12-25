@@ -3,7 +3,7 @@
 /// reconnect. Free of host access: it hands you bytes to send and you hand it the bytes you got.
 Package {
     name: "eventemitter.shared"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     batches: [
         Batch { name: "shared", include: ["shared/*.blood"], exclude: ["shared/*_tests.blood", "shared/*_bench.blood"] }
