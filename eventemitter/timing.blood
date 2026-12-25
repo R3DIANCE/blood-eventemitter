@@ -1,0 +1,219 @@
+/// Events and time: [[Debounce]], [[Throttle]] and [[Delay]].
+///
+/// Nothing here reads a clock. You pass the time in, in any unit, as a number that does not go
+/// back. So tests decide what time it is.
+namespace eventemitter
+
+/// Waits until it has been quiet for a while, then gives you the last event.
+pub struct Debounce<E> {
+    priv last: Option<E>,
+    priv quiet: u64,
+    priv most: u64,
+    /// When the first event came that has not been given out.
+    priv since: u64,
+    priv due: u64,
+}
+
+/// Gives an event out once nothing has come for `quiet`.
+pub fn Debounce.new<E>(quiet: u64) -> Debounce<E> { Debounce.with_most(quiet, std.u64.MAX) }
+
+/// The same, but at the latest `most` after the first event, even if it never gets quiet.
+pub fn Debounce.with_most<E>(quiet: u64, most: u64) -> Debounce<E> {
+    Debounce { last: .None, quiet, most, since: 0, due: 0 }
+}
+
+/// Takes an event at `now`. It replaces the one that is waiting.
+pub fn Debounce.push<E: Storable>(mut d: Debounce<E>, now: u64, move event: E) {
+    if d.last is .None { d.since = now }
+    d.last = .Some(move event)
+    d.due = std.num.min(now.saturating_add(d.quiet), d.since.saturating_add(d.most))
+}
+
+/// The event, if it is time for it.
+pub fn Debounce.poll<E: Storable>(mut d: Debounce<E>, now: u64) -> Option<E> {
+    if d.last is .None || now < d.due { return .None }
+    d.flush()
+}
+
+/// The waiting event, without waiting any longer.
+pub fn Debounce.flush<E: Storable>(mut d: Debounce<E>) -> Option<E> { std.mem.replace(mut d.last, .None) }
+
+/// When [[Debounce.poll]] will have something.
+pub fn Debounce.wake<E>(d: Debounce<E>) -> Option<u64> { if d.last is .None { .None } else { .Some(d.due) } }
+
+/// Lets an event through at most once in a while, and the last of those held back afterwards.
+pub struct Throttle<E> {
+    priv last: Option<E>,
+    priv every: u64,
+    /// When the next event may go.
+    priv next: u64,
+}
+
+pub fn Throttle.new<E>(every: u64) -> Throttle<E> { Throttle { last: .None, every, next: 0 } }
+
+/// Takes an event at `now` and returns it if it may go at once. Otherwise it is held back and
+/// replaces the one held back before.
+pub fn Throttle.push<E: Storable>(mut t: Throttle<E>, now: u64, move event: E) -> Option<E> {
+    if now < t.next {
+        t.last = .Some(move event)
+        return .None
+    }
+    t.next = now.saturating_add(t.every)
+    t.last = .None
+    .Some(move event)
+}
+
+/// The event held back, if it may go now.
+pub fn Throttle.poll<E: Storable>(mut t: Throttle<E>, now: u64) -> Option<E> {
+    if t.last is .None || now < t.next { return .None }
+    t.next = now.saturating_add(t.every)
+    std.mem.replace(mut t.last, .None)
+}
+
+/// When [[Throttle.poll]] will have something.
+pub fn Throttle.wake<E>(t: Throttle<E>) -> Option<u64> { if t.last is .None { .None } else { .Some(t.next) } }
+
+/// Names an event in a [[Delay]]. When the event is out, the name goes stale.
+@derive(Copy, Eq, Hash)
+pub struct Timer {
+    priv slot: u32,
+    priv turn: u32,
+}
+
+/// `spot` of a slot that has no event.
+priv const FREE: u32 = std.u32.MAX
+
+/// A place in the heap: when, the how-manieth, and for which slot.
+@derive(Copy)
+priv struct Wake {
+    priv at: u64,
+    priv order: u64,
+    priv slot: u32,
+}
+
+@derive(Copy)
+priv struct Spot {
+    priv turn: u32,
+    /// The place in the heap, or `FREE`.
+    priv spot: u32,
+    /// The next free slot.
+    priv next: u32,
+}
+
+/// Events for later, each at its own time.
+pub struct Delay<E> {
+    priv heap: Vec<Wake>,
+    priv spots: Vec<Spot>,
+    priv events: Vec<Option<E>>,
+    priv free: u32,
+    priv order: u64,
+}
+
+pub fn Delay.new<E>() -> Delay<E> { Delay { heap: [], spots: [], events: [], free: FREE, order: 0 } }
+
+/// Plans an event for the time `at`.
+pub fn Delay.add<E: Storable>(mut d: Delay<E>, at: u64, move event: E) -> Timer {
+    let slot = d.free
+    if slot == FREE {
+        slot = d.spots.len().to_u32()
+        assert slot < FREE
+        d.spots.push(Spot { turn: 1, spot: FREE, next: FREE })
+        d.events.push(.Some(move event))
+    } else {
+        d.free = d.spots[slot.to_u64()].next
+        d.events[slot.to_u64()] = .Some(move event)
+    }
+    let wake = Wake { at, order: d.order, slot }
+    d.order += 1
+    d.heap.push(wake)
+    d.settle(d.heap.len() - 1, wake)
+    Timer { slot, turn: d.spots[slot.to_u64()].turn }
+}
+
+/// The next event whose time has come, earliest first, and in the order they were added for the
+/// same time: `while delay.due(now) is .Some(event) { .. }`.
+pub fn Delay.due<E: Storable>(mut d: Delay<E>, now: u64) -> Option<E> {
+    if d.heap.is_empty() || d.heap[0].at > now { return .None }
+    d.take(d.heap[0].slot)
+}
+
+/// When [[Delay.due]] will have something.
+pub fn Delay.wake<E>(d: Delay<E>) -> Option<u64> { if d.heap.is_empty() { .None } else { .Some(d.heap[0].at) } }
+
+/// Whether the event is still waiting.
+pub fn Delay.has<E>(d: Delay<E>, t: Timer) -> bool {
+    let i = t.slot.to_u64()
+    i < d.spots.len() && d.spots[i].turn == t.turn && d.spots[i].spot != FREE
+}
+
+/// Takes an event back. `.None` when it is out already.
+pub fn Delay.cancel<E: Storable>(mut d: Delay<E>, t: Timer) -> Option<E> {
+    if d.has(t) { d.take(t.slot) } else { .None }
+}
+
+pub fn Delay.len<E>(d: Delay<E>) -> u64 { d.heap.len() }
+pub fn Delay.is_empty<E>(d: Delay<E>) -> bool { d.heap.is_empty() }
+
+/// Drops all events and keeps the memory.
+pub fn Delay.clear<E>(mut d: Delay<E>) {
+    while !d.heap.is_empty() {
+        let slot = d.heap[d.heap.len() - 1].slot
+        d.release(slot)
+        d.events[slot.to_u64()] = .None
+    }
+}
+
+priv fn Delay.take<E: Storable>(mut d: Delay<E>, slot: u32) -> Option<E> {
+    d.release(slot)
+    std.mem.replace(mut d.events[slot.to_u64()], .None)
+}
+
+/// Takes a slot out of the heap and ends its name.
+priv fn Delay.release<E>(mut d: Delay<E>, slot: u32) {
+    let i = slot.to_u64()
+    let spot = d.spots[i].spot.to_u64()
+    d.spots[i].spot = FREE
+    // A slot whose names have run out is not used again.
+    if d.spots[i].turn < std.u32.MAX {
+        d.spots[i].turn += 1
+        d.spots[i].next = d.free
+        d.free = slot
+    }
+    let last = d.heap.len() - 1
+    let moved = d.heap[last]
+    d.heap.truncate(last)
+    if spot < last { d.settle(spot, moved) }
+}
+
+@inline
+priv fn Wake.is_before(a: Wake, b: Wake) -> bool { a.at < b.at || (a.at == b.at && a.order < b.order) }
+
+/// Finds the place for `wake` in a heap with four children to a node, starting from place `from`,
+/// which is free to write over.
+priv fn Delay.settle<E>(mut d: Delay<E>, from: u64, wake: Wake) {
+    let i = from
+    while i > 0 {
+        let up = d.heap[(i - 1) / 4]
+        if !wake.is_before(up) { break }
+        d.put(i, up)
+        i = (i - 1) / 4
+    }
+    let n = d.heap.len()
+    while i * 4 + 1 < n {
+        let best = i * 4 + 1
+        for c in best + 1..std.num.min(best + 4, n) {
+            if d.heap[c].is_before(d.heap[best]) { best = c }
+        }
+        let down = d.heap[best]
+        if !down.is_before(wake) { break }
+        d.put(i, down)
+        i = best
+    }
+    d.put(i, wake)
+}
+
+@inline
+priv fn Delay.put<E>(mut d: Delay<E>, i: u64, wake: Wake) {
+    d.heap[i] = wake
+    d.spots[wake.slot.to_u64()].spot = i.to_u32()
+}

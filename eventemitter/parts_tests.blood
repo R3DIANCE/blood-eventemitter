@@ -1,0 +1,431 @@
+/// Tests for the queues, the timing parts, `History`, `Value` and `Graph`.
+namespace eventemitter
+
+test "Queue: refuses or drops the oldest when it is full" {
+    let q: Queue<u64> = Queue.new(3, .Refuse)
+    assert q.push(1) && q.push(2) && q.push(3) && !q.push(4) && q.lost() == 1
+    assert q.pop() == .Some(1) && q.push(5) && q.len() == 3
+    assert [q.pop(), q.pop(), q.pop(), q.pop()] == [.Some(2), .Some(3), .Some(5), .None]
+
+    let q: Queue<str> = Queue.new(2, .DropOldest)
+    for s in ["a", "b", "c", "d"] { assert q.push(s.clone()) }
+    assert q.lost() == 2 && q.pop() == .Some("c") && q.pop() == .Some("d") && q.is_empty()
+    assert Queue.new<u64>(0, .Refuse).limit == 1
+}
+
+test "Queue: a round ends although events come in" {
+    let q: Queue<u64> = Queue.new(100, .Refuse)
+    q.push(1)
+    q.push(2)
+    let seen: Vec<u64> = []
+    let left = q.len()
+    while q.pop_some(mut left) is .Some(e) {
+        seen.push(e)
+        q.push(e + 10)
+    }
+    assert seen == [1, 2] && q.len() == 2 && q.pop() == .Some(11)
+}
+
+test "Queue: does what a list does" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let limit = t.pick(12) + 1
+        let drop = t.bool()
+        let q: Queue<u64> = Queue.new(limit, if drop { .DropOldest } else { .Refuse })
+        let plain: Vec<u64> = []
+        let lost: u64 = 0
+        let right = true
+        for i in 0..t.pick(80) {
+            if t.pick(5) < 3 {
+                let full = plain.len() == limit
+                if full { lost += 1 }
+                if full && drop { plain.remove(0) ?? 0 }
+                if !full || drop { plain.push(i) }
+                if q.push(i) != (!full || drop) { right = false }
+            } else {
+                if q.pop() != plain.try_remove(0) { right = false }
+            }
+            if t.pick(30) == 0 {
+                q.clear()
+                plain.clear()
+            }
+            if q.len() != plain.len() || q.lost() != lost { right = false }
+        }
+        right
+    }
+}
+
+test "Latest: keeps the last event and the first place of each key" {
+    let q: Latest<str, u64> = Latest.new(2)
+    assert q.push("a", 1) && q.push("b", 2) && q.push("a", 3)
+    assert !q.push("c", 4) && q.lost() == 1 && q.len() == 2
+    assert q.pop() == .Some(3) && q.push("a", 5)
+    assert q.pop() == .Some(2) && q.pop() == .Some(5) && q.pop() is .None && q.is_empty()
+    q.push("x", 1)
+    q.clear()
+    assert q.is_empty() && q.pop() is .None && q.push("x", 2) && q.pop() == .Some(2)
+}
+
+test "Frame: events can be read for one frame, by everybody" {
+    let f: Frame<u64> = Frame.new()
+    f.send(1)
+    assert f.read().is_empty()
+    f.flip()
+    f.send(2)
+    assert f.read() == [1] && f.read() == [1]
+    f.flip()
+    assert f.read() == [2]
+    f.flip()
+    assert f.read().is_empty()
+}
+
+test "Debounce: waits for quiet, but not for ever" {
+    let d: Debounce<u64> = Debounce.new(10)
+    assert d.poll(0) is .None && d.wake() is .None
+    d.push(100, 1)
+    d.push(105, 2)
+    assert d.wake() == .Some(115) && d.poll(114) is .None
+    assert d.poll(115) == .Some(2) && d.poll(200) is .None
+    d.push(300, 3)
+    assert d.flush() == .Some(3) && d.poll(999) is .None
+
+    let d: Debounce<u64> = Debounce.with_most(10, 25)
+    for at in [0u64, 8, 16, 24] { d.push(at, at) }
+    assert d.wake() == .Some(25) && d.poll(24) is .None && d.poll(25) == .Some(24)
+    d.push(30, 7)
+    assert d.wake() == .Some(40)
+    let d: Debounce<u64> = Debounce.new(std.u64.MAX)
+    d.push(5, 1)
+    assert d.poll(std.u64.MAX - 1) is .None
+}
+
+test "Throttle: at most one in a while, and the last one is not lost" {
+    let t: Throttle<u64> = Throttle.new(10)
+    assert t.push(100, 1) == .Some(1)
+    assert t.push(103, 2) is .None && t.push(107, 3) is .None && t.wake() == .Some(110)
+    assert t.poll(109) is .None && t.poll(110) == .Some(3) && t.poll(120) is .None
+    assert t.push(119, 4) is .None && t.push(120, 5) == .Some(5) && t.poll(140) is .None
+}
+
+test "Throttle and Debounce: spacing holds for any times" {
+    verify.property(seed: 4, trials: 300) { mut t =>
+        let every = t.pick(20) + 1
+        let throttle: Throttle<u64> = Throttle.new(every)
+        let debounce: Debounce<u64> = Debounce.with_most(every, every * 3)
+        let now: u64 = 0
+        let last: Option<u64> = .None
+        let pushed: Option<u64> = .None
+        let first: Option<u64> = .None
+        let right = true
+        for i in 0..t.pick(60) {
+            now += t.pick(8)
+            let push = t.bool()
+            let out = if push { throttle.push(now, i) } else { throttle.poll(now) }
+            if out is .Some(_) {
+                if last is .Some(before) && now - before < every { right = false }
+                last = .Some(now)
+            }
+            if push {
+                debounce.push(now, i)
+                pushed = .Some(now)
+                if first is .None { first = .Some(now) }
+            }
+            let due = pushed is .Some(p) && first is .Some(f) && (now - p >= every || now - f >= every * 3)
+            let got = debounce.poll(now) is .Some(_)
+            if got != due { right = false }
+            if got {
+                pushed = .None
+                first = .None
+            }
+        }
+        right
+    }
+}
+
+test "Delay: does what a sorted list does" {
+    verify.property(seed: 5, trials: 300) { mut t =>
+        let d: Delay<u64> = Delay.new()
+        let plain: Vec<(u64, u64, Timer)> = []
+        let old: Vec<Timer> = []
+        let now: u64 = 0
+        let right = true
+        for i in 0..t.pick(120) {
+            match t.pick(6) {
+                k if k < 3 => {
+                    let at = now + t.pick(30)
+                    let timer = d.add(at, i)
+                    if old.contains(timer) { right = false }
+                    old.push(timer)
+                    let spot = plain.len()
+                    while spot > 0 && plain[spot - 1].0 > at { spot -= 1 }
+                    plain.insert(spot, (at, i, timer)) ?? ()
+                },
+                3 => {
+                    if old.len() > 0 {
+                        let timer = old[t.pick(old.len())]
+                        let want: Option<u64> = .None
+                        for p in plain {
+                            if p.2 == timer { want = .Some(p.1) }
+                        }
+                        if d.has(timer) != (want is .Some(_)) { right = false }
+                        plain.retain { p => p.2 != timer }
+                        if d.cancel(timer) != want { right = false }
+                    }
+                },
+                _ => {
+                    now += t.pick(12)
+                    while plain.len() > 0 && plain[0].0 <= now {
+                        if d.wake() != .Some(plain[0].0) || d.due(now) != .Some(plain[0].1) { right = false }
+                        plain.remove(0) ?? plain[0]
+                    }
+                    if d.due(now) is .Some(_) { right = false }
+                },
+            }
+            if d.len() != plain.len() { right = false }
+        }
+        d.clear()
+        for timer in old {
+            if d.has(timer) { right = false }
+        }
+        right && d.is_empty() && d.due(std.u64.MAX) is .None
+    }
+}
+
+priv fn is_view(got: Option<view u64>, want: u64) -> bool { got is .Some(v) && v == want }
+
+test "History: the last events, and readers that know what they missed" {
+    let h: History<u64> = History.new(3)
+    assert h.last() is .None && h.is_empty()
+    let slow = h.from_oldest()
+    for i in 1u64..=5 { h.push(i) }
+    assert is_view(h.last(), 5) && h.len() == 3
+    let late = h.from_oldest()
+    let fresh = h.from_now()
+    let seen: Vec<u64> = []
+    while h.read(mut slow) is .Some(e) { seen.push(e.to_owned()) }
+    assert seen == [3, 4, 5] && slow.missed == 2
+    assert is_view(h.read(mut late), 3) && late.missed == 0 && h.read(mut fresh) is .None
+    h.push(6)
+    assert is_view(h.read(mut fresh), 6) && is_view(h.read(mut slow), 6) && is_view(h.read(mut late), 4)
+    h.clear()
+    assert h.last() is .None && h.read(mut late) is .None && late.missed == 2
+    h.push(7)
+    assert is_view(h.last(), 7) && is_view(h.read(mut late), 7) && is_view(h.read(mut slow), 7) && slow.missed == 2
+    for i in 8u64..=11 { h.push(i) }
+    assert is_view(h.last(), 11) && is_view(h.read(mut slow), 9) && slow.missed == 3
+}
+
+test "Value: counts its changes" {
+    let v = Value.new<str>("a")
+    let seen: u64 = 0
+    assert v.changed(mut seen) && !v.changed(mut seen)
+    assert !v.set("a") && !v.changed(mut seen)
+    assert v.set("b") && v.get() == "b" && v.changed(mut seen) && !v.changed(mut seen)
+}
+
+priv struct Cart {
+    count: u64 = 1,
+    price: u64 = 5,
+    sum: u64 = 0,
+    tax: u64 = 0,
+    total: u64 = 0,
+    shown: Vec<u64> = [],
+}
+
+/// Sets `to` and returns whether it is a different value.
+priv fn put(mut to: u64, value: u64) -> bool {
+    let news = to != value
+    to = value
+    news
+}
+
+test "Graph: what depends on two changed things runs once, with both up to date" {
+    let g: Graph<Cart> = Graph.new()
+    let c = Cart {}
+    let count = g.source()
+    let price = g.source()
+    let sum = g.derive([count, price], { mut c => put(mut c.sum, c.count * c.price) })
+    let tax = g.derive([sum], { mut c => put(mut c.tax, c.sum / 10) })
+    let total = g.derive([sum, tax], { mut c => put(mut c.total, c.sum + c.tax) })
+    let show = g.derive([total], { mut c => { c.shown.push(c.total); false } })
+    assert g.run(mut c) == 4 && c.shown == [5] && g.run(mut c) == 0
+
+    // Two changes, one pass.
+    c.count = 4
+    g.touch(count)
+    c.price = 10
+    g.touch(price)
+    assert g.run(mut c) == 4 && c.shown == [5, 44]
+
+    // The sum comes out the same, so nothing after it runs.
+    c.count = 2
+    c.price = 20
+    g.touch(count)
+    g.touch(price)
+    assert g.run(mut c) == 1 && c.shown == [5, 44]
+
+    assert !g.remove(sum) && g.remove(show) && !g.remove(show) && !g.has(show) && g.len() == 5
+    c.price = 1
+    g.touch(price)
+    assert g.run(mut c) == 3 && c.total == 2 && c.shown.len() == 2
+    assert g.remove(total) && g.remove(tax) && g.remove(sum) && g.remove(count)
+}
+
+test "Graph: one pass gives what working everything out again gives" {
+    let run: fn(mut u64) -> bool = { _ => true }
+    verify.property(seed: 6, trials: 300) { mut t =>
+        let g: Graph<u64> = Graph.new()
+        // A node, what it adds up, and its value. Sources have an empty list.
+        let nodes: Vec<(Node, Vec<u64>, u64)> = []
+        let right = true
+        for i in 0..t.pick(90) {
+            match t.pick(7) {
+                0 => nodes.push((g.source(), [], i)),
+                k if k < 4 => {
+                    let needs: Vec<u64> = []
+                    let handles: Vec<Node> = []
+                    for _ in 0..t.pick(4) {
+                        if nodes.len() == 0 { break }
+                        let n = t.pick(nodes.len())
+                        if !g.has(nodes[n].0) { continue }
+                        needs.push(n)
+                        handles.push(nodes[n].0)
+                    }
+                    if needs.len() > 0 {
+                        let node = g.derive(handles, run)
+                        for other in nodes {
+                            if other.0 == node { right = false }
+                        }
+                        nodes.push((node, move needs, 0))
+                    }
+                },
+                4 => {
+                    if nodes.len() > 0 {
+                        let n = t.pick(nodes.len())
+                        if g.has(nodes[n].0) && nodes[n].1.is_empty() {
+                            nodes[n].2 = i / 3
+                            g.touch(nodes[n].0)
+                        }
+                    }
+                },
+                5 => {
+                    if nodes.len() > 0 {
+                        let n = t.pick(nodes.len())
+                        let used = false
+                        for other in nodes {
+                            if g.has(other.0) && other.1.contains(n) { used = true }
+                        }
+                        let want = g.has(nodes[n].0) && !used
+                        if g.remove(nodes[n].0) != want { right = false }
+                    }
+                },
+                _ => {
+                    let ran: Vec<Node> = []
+                    while g.next() is .Some((node, _)) {
+                        if ran.contains(node) { right = false }
+                        ran.push(node)
+                        for n in 0..nodes.len() {
+                            if nodes[n].0 != node { continue }
+                            let sum: u64 = 1
+                            for need in nodes[n].1 { sum += nodes[need].2 }
+                            if nodes[n].2 != sum {
+                                nodes[n].2 = sum
+                                g.touch(node)
+                            }
+                        }
+                    }
+                    for node in nodes {
+                        if !g.has(node.0) || node.1.is_empty() { continue }
+                        let sum: u64 = 1
+                        for need in node.1 { sum += nodes[need].2 }
+                        if node.2 != sum { right = false }
+                    }
+                },
+            }
+        }
+        right
+    }
+}
+
+priv fn warm(mut f: Frame<u64>, mut q: Queue<u64>, mut l: Latest<u64, u64>, mut d: Delay<u64>, mut h: History<u64>, mut g: Graph<u64>, source: Node, now: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0u64..20 {
+        f.send(i)
+        q.push(i)
+        l.push(i % 7, i)
+        d.add(now + i % 5, i)
+        h.push(i)
+    }
+    f.flip()
+    for i in 0..f.read().len() { sum += f.read()[i] }
+    while q.pop() is .Some(e) { sum += e }
+    while l.pop() is .Some(e) { sum += e }
+    while d.due(now + 10) is .Some(e) { sum += e }
+    g.touch(source)
+    sum + g.run(mut sum)
+}
+
+test "Parts: warm, nothing allocates" {
+    let f: Frame<u64> = Frame.new()
+    let q: Queue<u64> = Queue.new(16, .DropOldest)
+    let l: Latest<u64, u64> = Latest.new(8)
+    let d: Delay<u64> = Delay.new()
+    let h: History<u64> = History.new(8)
+    let g: Graph<u64> = Graph.new()
+    let source = g.source()
+    g.derive([source], { mut n => { n += 1; true } })
+    for i in 0u64..4 { warm(mut f, mut q, mut l, mut d, mut h, mut g, source, i * 100) }
+    let before = std.perf.heap_allocs()
+    for i in 4u64..50 { warm(mut f, mut q, mut l, mut d, mut h, mut g, source, i * 100) }
+    assert std.perf.heap_allocs() == before
+}
+
+/// The receiving end of a program with worker threads: the emitter stays on one thread, and a
+/// bounded channel of `std` brings the events there.
+priv struct Totals {
+    done: Emitter<fn(mut Totals, (u64, u64)) -> ()> = Emitter.new(),
+    sums: Vec<u64> = [],
+    last: Vec<u64> = [],
+    in_order: bool = true,
+}
+
+priv fn send_all(ch: std.sync.Channel<(u64, u64)>, id: u64, each: u64) {
+    for i in 1..=each { let _ = ch.send((id, i)) }
+}
+
+test "Threads: a bounded channel brings events to the thread of the emitter" {
+    let workers: u64 = 4
+    let each: u64 = 5_000
+    let app = Totals {}
+    for _ in 0..workers {
+        app.sums.push(0)
+        app.last.push(0)
+    }
+    app.done.on { mut app, e => {
+        app.sums[e.0] += 1
+        if e.1 <= app.last[e.0] { app.in_order = false }
+        app.last[e.0] = e.1
+    } }
+    provide { std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<(u64, u64)> = std.sync.Channel.new(64)
+        scope {
+            let a = fork { send_all(ch, 0, each) }
+            let b = fork { send_all(ch, 1, each) }
+            let c = fork { send_all(ch, 2, each) }
+            let d = fork { send_all(ch, 3, each) }
+            let left = workers * each
+            while left > 0 {
+                let e = ch.recv() catch { std.sync.ChannelClosed {} => break }
+                left -= 1
+                let w = app.done.walk()
+                while app.done.next(mut w) is .Some(call) { call(mut app, e) }
+            }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+            std.tasks.Task.join_ok(move d)
+        }
+        std.sync.Channel.release(move ch)
+    }
+    assert app.in_order
+    for i in 0..workers { assert app.sums[i] == each }
+}

@@ -1,0 +1,77 @@
+/// `History`: the last events, for those who come later or read at their own pace.
+namespace eventemitter
+
+/// Keeps the last events. With a size of 1 it holds the current value, which a new listener can
+/// start from.
+pub struct History<E> {
+    priv items: Vec<E>,
+    /// The place of the next event once it is full.
+    priv head: u64,
+    priv size: u64,
+    /// How many events there have ever been.
+    priv count: u64,
+}
+
+/// Keeps the last `size` events, at least 1.
+pub fn History.new<E>(size: u64) -> History<E> { History { items: [], head: 0, size: std.num.max(size, 1), count: 0 } }
+
+/// Adds an event, in place of the oldest when it is full.
+pub fn History.push<E: Storable>(mut h: History<E>, move event: E) {
+    h.count += 1
+    if h.items.len() < h.size {
+        h.items.push(move event)
+        return
+    }
+    h.items[h.head] = move event
+    h.head += 1
+    if h.head == h.size { h.head = 0 }
+}
+
+/// The place of the event that `ago` others came after.
+@inline
+priv fn History.place<E>(h: History<E>, ago: u64) -> u64 {
+    let n = h.items.len()
+    let at = h.head + n - 1 - ago
+    if at >= n { at - n } else { at }
+}
+
+/// The latest event.
+pub fn History.last<E>(h: History<E>) -> Option<view E> {
+    if h.items.is_empty() { .None } else { .Some(h.items[h.place(0)]) }
+}
+
+/// The number of events it holds now.
+pub fn History.len<E>(h: History<E>) -> u64 { h.items.len() }
+pub fn History.is_empty<E>(h: History<E>) -> bool { h.items.is_empty() }
+
+/// Forgets the events and keeps the memory. Readers go on with the next one.
+pub fn History.clear<E>(mut h: History<E>) { 
+    h.items.clear()
+    h.head = 0
+}
+
+/// How far somebody has read in a [[History]]. As many as you like may read the same one.
+@derive(Copy)
+pub struct Reader {
+    priv next: u64,
+    /// How many events were gone before they were read.
+    pub missed: u64,
+}
+
+/// Reads from the oldest event it still has.
+pub fn History.from_oldest<E>(h: History<E>) -> Reader { Reader { next: h.count - h.items.len(), missed: 0 } }
+
+/// Reads only what comes from now on.
+pub fn History.from_now<E>(h: History<E>) -> Reader { Reader { next: h.count, missed: 0 } }
+
+/// The next event this reader has not seen: `while h.read(mut reader) is .Some(event) { .. }`.
+pub fn History.read<E>(h: History<E>, mut r: Reader) -> Option<view E> {
+    let oldest = h.count - h.items.len()
+    if r.next < oldest {
+        r.missed += oldest - r.next
+        r.next = oldest
+    }
+    if r.next >= h.count { return .None }
+    r.next += 1
+    .Some(h.items[h.place(h.count - r.next)])
+}

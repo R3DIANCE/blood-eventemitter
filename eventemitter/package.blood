@@ -1,0 +1,15 @@
+/// Event emitter, event bus and publish-subscribe: callbacks with priorities and groups, topics
+/// with wildcards, queues, debounce and throttle, replay, and derived state. Compact, free of
+/// host access and allocation-free once warm.
+Package {
+    name: "eventemitter"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    // Benchmarks read a clock. Beside the tests, they stay out of the projects that add this.
+    batches: [
+        Batch { name: "eventemitter", include: ["eventemitter/*.blood"], exclude: ["eventemitter/*_tests.blood", "eventemitter/*_bench.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["eventemitter/*_tests.blood", "eventemitter/*_bench.blood"] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

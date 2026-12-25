@@ -1,0 +1,228 @@
+/// Derived state: [[Value]], which knows when it changed, and [[Graph]], which updates what
+/// depends on it, each thing once and in the right order.
+namespace eventemitter
+
+/// A value that counts its changes.
+pub struct Value<T> {
+    priv now: T,
+    priv version: u64,
+}
+
+pub fn Value.new<T>(move first: T) -> Value<T> { Value { now: move first, version: 1 } }
+
+/// The value.
+@inline
+pub fn Value.get<T>(v: Value<T>) -> view T { v.now }
+
+/// Sets the value and returns whether it is a different one.
+pub fn Value.set<T: std.Eq + Storable>(mut v: Value<T>, move next: T) -> bool {
+    if v.now == next { return false }
+    v.now = move next
+    v.version += 1
+    true
+}
+
+/// Whether it changed since this was last asked with the same `seen`, which starts at 0.
+pub fn Value.changed<T>(v: Value<T>, mut seen: u64) -> bool {
+    let news = seen != v.version
+    seen = v.version
+    news
+}
+
+/// Names a source or a step in a [[Graph]].
+@derive(Copy, Eq, Hash)
+pub struct Node {
+    priv slot: u32,
+    priv turn: u32,
+}
+
+priv const NONE: u32 = std.u32.MAX
+
+priv struct Step<C> {
+    /// `None` for a source, and for a free slot.
+    priv run: Option<fn(mut C) -> bool>,
+    /// The first edge to a step that depends on this one.
+    priv first: u32,
+    /// How many steps depend on this one.
+    priv users: u32,
+    priv turn: u32,
+    priv live: bool,
+}
+
+@derive(Copy)
+priv struct Edge {
+    priv from: u32,
+    priv to: u32,
+    /// The next edge from the same place, or the next free edge.
+    priv next: u32,
+}
+
+/// Which parts of a state `C` follow from which others.
+///
+/// A step can only depend on what was there before it, so slots in rising order are always a
+/// right order, and one pass over the marked ones updates each step once. That holds also when it
+/// depends on two others that share a source.
+pub struct Graph<C> {
+    priv steps: Vec<Step<C>>,
+    priv edges: Vec<Edge>,
+    priv free_edge: u32,
+    priv free: Vec<u32>,
+    /// One bit for each step that has to run.
+    priv marks: Vec<u64>,
+    /// No mark is in a word before this one.
+    priv low: u64,
+}
+
+pub fn Graph.new<C>() -> Graph<C> { Graph { steps: [], edges: [], free_edge: NONE, free: [], marks: [], low: 0 } }
+
+/// Something you change yourself. Tell the graph with [[Graph.touch]].
+pub fn Graph.source<C>(mut g: Graph<C>) -> Node { g.insert(.None, []) }
+
+/// A step that brings one part of the state up to date and returns whether that changed. It runs
+/// when one of `needs` has changed, and when it returns `false`, what depends on it does not run.
+/// It also runs in the first pass.
+///
+/// Traps if one of `needs` was removed.
+pub fn Graph.derive<C>(mut g: Graph<C>, needs: [Node], run: fn(mut C) -> bool) -> Node {
+    let node = g.insert(.Some(run), needs)
+    g.mark(node.slot.to_u64())
+    node
+}
+
+priv fn Graph.insert<C>(mut g: Graph<C>, run: Option<fn(mut C) -> bool>, needs: [Node]) -> Node {
+    let above: u32 = 0
+    for i in 0..needs.len() {
+        assert g.has(needs[i])
+        above = std.num.max(above, needs[i].slot + 1)
+    }
+    let slot = NONE
+    for i in 0..g.free.len() {
+        if g.free[i] >= above {
+            slot = g.free.swap_remove(i) ?? NONE
+            break
+        }
+    }
+    let turn: u32 = 1
+    if slot == NONE {
+        slot = g.steps.len().to_u32()
+        assert slot < NONE
+        g.steps.push(Step { run, first: NONE, users: 0, turn, live: true })
+        if g.marks.len() * 64 < g.steps.len() { g.marks.push(0) }
+    } else {
+        turn = g.steps[slot.to_u64()].turn
+        g.steps[slot.to_u64()] = Step { run, first: NONE, users: 0, turn, live: true }
+    }
+    for i in 0..needs.len() { g.join(needs[i].slot, slot) }
+    Node { slot, turn }
+}
+
+priv fn Graph.join<C>(mut g: Graph<C>, from: u32, to: u32) {
+    let edge = Edge { from, to, next: g.steps[from.to_u64()].first }
+    let at = g.free_edge
+    if at == NONE {
+        at = g.edges.len().to_u32()
+        g.edges.push(edge)
+    } else {
+        g.free_edge = g.edges[at.to_u64()].next
+        g.edges[at.to_u64()] = edge
+    }
+    g.steps[from.to_u64()].first = at
+    g.steps[from.to_u64()].users += 1
+}
+
+/// Whether the node was not removed.
+pub fn Graph.has<C>(g: Graph<C>, n: Node) -> bool {
+    let i = n.slot.to_u64()
+    i < g.steps.len() && g.steps[i].turn == n.turn && g.steps[i].live
+}
+
+/// Takes a node out. Returns `false`, and does nothing, while a step depends on it or when it is
+/// gone. It looks at every edge.
+pub fn Graph.remove<C>(mut g: Graph<C>, n: Node) -> bool {
+    if !g.has(n) || g.steps[n.slot.to_u64()].users > 0 { return false }
+    for i in 0..g.edges.len() {
+        if g.edges[i].to == n.slot { g.cut(i.to_u32()) }
+    }
+    let i = n.slot.to_u64()
+    g.steps[i].run = .None
+    g.steps[i].live = false
+    if n.turn < std.u32.MAX {
+        g.steps[i].turn = n.turn + 1
+        g.free.push(n.slot)
+    }
+    true
+}
+
+priv fn Graph.cut<C>(mut g: Graph<C>, at: u32) {
+    let edge = g.edges[at.to_u64()]
+    let from = edge.from.to_u64()
+    if g.steps[from].first == at {
+        g.steps[from].first = edge.next
+    } else {
+        let before = g.steps[from].first
+        while g.edges[before.to_u64()].next != at { before = g.edges[before.to_u64()].next }
+        g.edges[before.to_u64()].next = edge.next
+    }
+    g.steps[from].users -= 1
+    g.edges[at.to_u64()] = Edge { from: NONE, to: NONE, next: g.free_edge }
+    g.free_edge = at
+}
+
+@inline
+priv fn Graph.mark<C>(mut g: Graph<C>, i: u64) {
+    g.marks[i / 64] |= 1u64 << (i % 64)
+    g.low = std.num.min(g.low, i / 64)
+}
+
+/// Says that a node has changed. What depends on it runs in the next pass. Touch as many as you
+/// like before that: each step still runs once.
+pub fn Graph.touch<C>(mut g: Graph<C>, n: Node) {
+    if !g.has(n) { return }
+    let at = g.steps[n.slot.to_u64()].first
+    while at != NONE {
+        let edge = g.edges[at.to_u64()]
+        g.mark(edge.to.to_u64())
+        at = edge.next
+    }
+}
+
+/// The next step to run, or `.None` when all is up to date. Use it when the graph is part of the
+/// state, and [[Graph.touch]] the node if its step returned `true`:
+///
+/// ```blood
+/// while app.graph.next() is .Some((node, run)) {
+///     if run(mut app) { app.graph.touch(node) }
+/// }
+/// ```
+pub fn Graph.next<C>(mut g: Graph<C>) -> Option<(Node, fn(mut C) -> bool)> {
+    while g.low < g.marks.len() {
+        let word = g.marks[g.low]
+        if word == 0 {
+            g.low += 1
+            continue
+        }
+        let i = g.low * 64 + word.trailing_zeros()
+        g.marks[g.low] = word & (word - 1)
+        if g.steps[i].run is .Some(run) { return .Some((Node { slot: i.to_u32(), turn: g.steps[i].turn }, run)) }
+    }
+    .None
+}
+
+/// Runs every step that has to, each once, and returns how many those were.
+pub fn Graph.run<C>(mut g: Graph<C>, mut state: C) -> u64 {
+    let n: u64 = 0
+    while g.next() is .Some((node, run)) {
+        if run(mut state) { g.touch(node) }
+        n += 1
+    }
+    n
+}
+
+/// The number of sources and steps.
+pub fn Graph.len<C>(g: Graph<C>) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.steps.len() {
+        if g.steps[i].live { n += 1 }
+    }
+    n
+}

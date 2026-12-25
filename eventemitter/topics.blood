@@ -1,0 +1,417 @@
+/// `Topics`: publish and subscribe by name, with patterns such as `user.*.created`.
+namespace eventemitter
+
+/// Why a pattern is refused.
+@derive(Copy, Eq, Show)
+pub enum BadPattern {
+    /// Nothing before, between or after the dots.
+    EmptyPart,
+    /// A `*` beside other characters.
+    StarInPart,
+    /// More parts than [[MOST_PARTS]].
+    TooLong,
+}
+
+/// How many parts a pattern may have. Topics may have any number.
+pub const MOST_PARTS: u64 = 64
+
+/// Names one subscription in [[Topics]]. It goes stale like a [[Listener]].
+@derive(Copy, Eq, Hash)
+pub struct Subscription {
+    priv key: u64,
+    priv slot: u32,
+}
+
+@derive(Copy)
+priv struct Sub<L> {
+    /// Priority, count and marks, as in an [[Emitter]]. 0 when the slot is free.
+    priv key: u64,
+    priv call: L,
+    /// The others with the same pattern. `next` is the next free slot when this one is free.
+    priv next: u32,
+    priv prev: u32,
+    priv node: u32,
+    priv group: u32,
+}
+
+/// One part of a pattern, below the parts before it.
+priv struct Part {
+    priv text: str,
+    priv parent: u32,
+    /// How many parts and subscriptions hang on this one. At 0 it goes.
+    priv users: u32,
+    /// The first subscription whose pattern ends here.
+    priv first: u32,
+    /// The parts `*` and `**` right below.
+    priv one: u32,
+    priv many: u32,
+    priv hash: u32,
+    /// The step of the search that came here last.
+    priv seen: u64,
+    /// Whether this is a `**`.
+    priv deep: bool,
+}
+
+/// Listeners for topics.
+///
+/// A topic is a name of parts with dots between them, such as `user.42.created`. In a pattern, `*`
+/// stands for exactly one part and `**` for any number of parts, also none. Topics and patterns
+/// are exact in upper and lower case.
+///
+/// The patterns share their beginnings in a tree, so publishing costs time for the parts of the
+/// topic and for what matches, not for the number of patterns.
+pub struct Topics<L> {
+    priv subs: Vec<Sub<L>>,
+    priv parts: Vec<Part>,
+    /// Finds a part by its parent and text: a hash table of places in `parts`, with linear probing.
+    priv table: Vec<u32>,
+    priv named: u64,
+    priv free_sub: u32,
+    priv free_part: u32,
+    priv turn: u64,
+    priv count: u64,
+    priv step: u64,
+    /// The parts a search stands on, now and after the next step.
+    priv here: Vec<u32>,
+    priv there: Vec<u32>,
+}
+
+/// The listeners of one published topic. Keep one and use it again, and publishing does not
+/// allocate.
+pub struct Hits {
+    priv found: Vec<Subscription>,
+    priv at: u64,
+}
+
+pub fn Hits.new() -> Hits { Hits { found: [], at: 0 } }
+
+/// How many listeners there were when the topic was published.
+pub fn Hits.len(h: Hits) -> u64 { h.found.len() }
+
+priv const ROOT: u32 = 0
+
+/// Without subscriptions.
+pub fn Topics.new<L>() -> Topics<L> {
+    Topics { subs: [], parts: [], table: [], named: 0, free_sub: NONE, free_part: NONE, turn: ONE, count: 0, step: 0, here: [], there: [] }
+}
+
+/// Subscribes a listener of any kind to a pattern. For functions there is [[Topics.on]].
+pub fn Topics.add_with<L: std.Copy>(mut t: Topics<L>, pattern: str, options: Options, listener: L) -> Subscription fails { BadPattern } {
+    check_pattern(pattern)?
+    assert t.turn < TURN
+    if t.parts.is_empty() { t.parts.push(part("", NONE, 0)) }
+    let node = ROOT
+    let text: [u8] = pattern
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), '.')
+        node = t.below(node, pattern[from..to])
+        from = to + 1
+    }
+    let key = ((127 - options.priority.to_i64()).to_u64() << 56) | t.turn | (if options.once { ONCE } else { 0 })
+    t.turn += ONE
+    let first = t.parts[node.to_u64()].first
+    let sub = Sub { key, call: listener.clone(), next: first, prev: NONE, node, group: options.group }
+    let slot = t.free_sub
+    if slot == NONE {
+        slot = t.subs.len().to_u32()
+        assert slot < NONE
+        t.subs.push(sub)
+    } else {
+        t.free_sub = t.subs[slot.to_u64()].next
+        t.subs[slot.to_u64()] = sub
+    }
+    if first != NONE { t.subs[first.to_u64()].prev = slot }
+    t.parts[node.to_u64()].first = slot
+    t.parts[node.to_u64()].users += 1
+    t.count += 1
+    Subscription { key: key & ~MARKS, slot }
+}
+
+/// Subscribes a listener of any kind to a pattern, after all others of priority 0.
+pub fn Topics.add<L: std.Copy>(mut t: Topics<L>, pattern: str, listener: L) -> Subscription fails { BadPattern } {
+    t.add_with(pattern, Options {}, listener)?
+}
+
+/// Subscribes a function to a pattern. It gets your state, the topic and the event.
+pub fn Topics.on<C, E, R>(mut t: Topics<fn(mut C, str, E) -> R>, pattern: str, call: fn(mut C, str, E) -> R) -> Subscription fails { BadPattern } {
+    t.add_with(pattern, Options {}, call)?
+}
+
+/// Subscribes a function to a pattern with a priority, a group or for one event.
+pub fn Topics.on_with<C, E, R>(mut t: Topics<fn(mut C, str, E) -> R>, pattern: str, options: Options, call: fn(mut C, str, E) -> R) -> Subscription fails { BadPattern } {
+    t.add_with(pattern, options, call)?
+}
+
+priv fn check_pattern(pattern: str) fails { BadPattern } {
+    let text: [u8] = pattern
+    let start: u64 = 0
+    let stars: u64 = 0
+    let parts: u64 = 1
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] != '.' {
+            if text[i] == '*' { stars += 1 }
+            continue
+        }
+        let size = i - start
+        if size == 0 { fail .EmptyPart }
+        if stars > 0 && (stars != size || size > 2) { fail .StarInPart }
+        if parts > MOST_PARTS { fail .TooLong }
+        parts += 1
+        start = i + 1
+        stars = 0
+    }
+}
+
+priv fn part(text: str, parent: u32, hash: u32) -> Part {
+    Part { text: text.clone(), parent, users: 0, first: NONE, one: NONE, many: NONE, hash, seen: 0, deep: false }
+}
+
+/// The part `text` right below `parent`, made if it is not there.
+priv fn Topics.below<L>(mut t: Topics<L>, parent: u32, text: str) -> u32 {
+    let up = parent.to_u64()
+    if text == "*" {
+        if t.parts[up].one == NONE {
+            let made = t.make(part(text, parent, 0))
+            t.parts[up].one = made
+        }
+        return t.parts[up].one
+    }
+    if text == "**" {
+        if t.parts[up].many == NONE {
+            let fresh = part(text, parent, 0)
+            fresh.deep = true
+            let made = t.make(move fresh)
+            t.parts[up].many = made
+        }
+        return t.parts[up].many
+    }
+    let hash = hash_of(parent, text)
+    let found = t.named_below(parent, text, hash)
+    if found != NONE { return found }
+    let made = t.make(part(text, parent, hash))
+    if (t.named + 1) * 4 > t.table.len() * 3 { t.spread() }
+    t.named += 1
+    t.enter(made)
+    made
+}
+
+priv fn Topics.make<L>(mut t: Topics<L>, move fresh: Part) -> u32 {
+    let at = t.free_part
+    t.parts[fresh.parent.to_u64()].users += 1
+    if at == NONE {
+        at = t.parts.len().to_u32()
+        assert at < NONE
+        t.parts.push(move fresh)
+    } else {
+        t.free_part = t.parts[at.to_u64()].first
+        t.parts[at.to_u64()] = move fresh
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn hash_of(parent: u32, text: [u8]) -> u32 {
+    let h = std.hash.wyhash(text, parent.to_u64())
+    (h ^ (h >> 32)).to_u32()
+}
+
+@inline
+priv fn Topics.named_below<L>(t: Topics<L>, parent: u32, text: [u8], hash: u32) -> u32 {
+    if t.table.is_empty() { return NONE }
+    let mask = t.table.len() - 1
+    let i = hash.to_u64() & mask
+    while t.table[i] != NONE {
+        let p = t.parts[t.table[i].to_u64()]
+        if p.hash == hash && p.parent == parent {
+            let other: [u8] = p.text
+            if other.eq(text) { return t.table[i] }
+        }
+        i = (i + 1) & mask
+    }
+    NONE
+}
+
+/// Puts a part into the table, which has room.
+priv fn Topics.enter<L>(mut t: Topics<L>, at: u32) {
+    let mask = t.table.len() - 1
+    let i = t.parts[at.to_u64()].hash.to_u64() & mask
+    while t.table[i] != NONE { i = (i + 1) & mask }
+    t.table[i] = at
+}
+
+/// Doubles the table.
+@inline(never)
+priv fn Topics.spread<L>(mut t: Topics<L>) {
+    let size = std.num.max(t.table.len() * 2, 8)
+    let old = std.mem.replace(mut t.table, Vec.filled(size, NONE))
+    for i in 0..old.len() {
+        if old[i] != NONE { t.enter(old[i]) }
+    }
+}
+
+/// Takes a part out of the table and moves up what could no longer be found.
+priv fn Topics.leave<L>(mut t: Topics<L>, at: u32) {
+    let mask = t.table.len() - 1
+    let hole = t.parts[at.to_u64()].hash.to_u64() & mask
+    while t.table[hole] != at { hole = (hole + 1) & mask }
+    let i = hole
+    while true {
+        i = (i + 1) & mask
+        let other = t.table[i]
+        if other == NONE { break }
+        let home = t.parts[other.to_u64()].hash.to_u64() & mask
+        // It may move to the hole if its home is not between the two.
+        if (i.wrapping_sub(home) & mask) >= (i.wrapping_sub(hole) & mask) {
+            t.table[hole] = other
+            hole = i
+        }
+    }
+    t.table[hole] = NONE
+    t.named -= 1
+}
+
+/// Takes one user from a part, and removes it and those above it that have none left.
+priv fn Topics.unuse<L>(mut t: Topics<L>, node: u32) {
+    let at = node
+    while at != NONE {
+        let i = at.to_u64()
+        t.parts[i].users -= 1
+        if t.parts[i].users > 0 || at == ROOT { return }
+        let parent = t.parts[i].parent
+        let up = parent.to_u64()
+        if t.parts[up].one == at {
+            t.parts[up].one = NONE
+        } else if t.parts[up].many == at {
+            t.parts[up].many = NONE
+        } else {
+            t.leave(at)
+        }
+        t.parts[i].text = ""
+        t.parts[i].parent = NONE
+        t.parts[i].first = t.free_part
+        t.free_part = at
+        at = parent
+    }
+}
+
+/// Whether the subscription is not over.
+pub fn Topics.has<L>(t: Topics<L>, s: Subscription) -> bool {
+    let i = s.slot.to_u64()
+    i < t.subs.len() && s.key != 0 && (t.subs[i].key & ~MARKS) == s.key
+}
+
+/// Unsubscribes. Returns `false`, and does nothing, when that already happened.
+pub fn Topics.off<L>(mut t: Topics<L>, s: Subscription) -> bool {
+    if !t.has(s) { return false }
+    let i = s.slot.to_u64()
+    let next = t.subs[i].next
+    let prev = t.subs[i].prev
+    let node = t.subs[i].node
+    if prev == NONE { t.parts[node.to_u64()].first = next } else { t.subs[prev.to_u64()].next = next }
+    if next != NONE { t.subs[next.to_u64()].prev = prev }
+    t.subs[i].key = 0
+    t.subs[i].next = t.free_sub
+    t.free_sub = s.slot
+    t.count -= 1
+    t.unuse(node)
+    true
+}
+
+/// Unsubscribes everybody of a group and returns how many that were. It looks at every
+/// subscription.
+pub fn Topics.off_group<L>(mut t: Topics<L>, group: u32) -> u64 {
+    if group == 0 { return 0 }
+    let gone: u64 = 0
+    for i in 0..t.subs.len() {
+        let key = t.subs[i].key & ~MARKS
+        if key != 0 && t.subs[i].group == group {
+            t.off(Subscription { key, slot: i.to_u32() })
+            gone += 1
+        }
+    }
+    gone
+}
+
+/// Unsubscribes everybody and keeps the memory for reuse.
+pub fn Topics.clear<L>(mut t: Topics<L>) {
+    for i in 0..t.subs.len() {
+        let key = t.subs[i].key & ~MARKS
+        if key != 0 { t.off(Subscription { key, slot: i.to_u32() }) }
+    }
+}
+
+/// The number of subscriptions.
+pub fn Topics.len<L>(t: Topics<L>) -> u64 { t.count }
+pub fn Topics.is_empty<L>(t: Topics<L>) -> bool { t.count == 0 }
+
+/// Finds who listens to `topic`. Call each listener [[Topics.next]] returns:
+///
+/// ```blood
+/// let hits = eventemitter.Hits.new()
+/// app.topics.publish(topic, mut hits)
+/// while app.topics.next(mut hits) is .Some(call) { call(mut app, topic, event) }
+/// ```
+///
+/// They come by priority, then in the order they subscribed, whatever their pattern. A listener
+/// with several patterns that match is called for each.
+pub fn Topics.publish<L>(mut t: Topics<L>, topic: str, mut hits: Hits) {
+    hits.found.clear()
+    hits.at = 0
+    if t.count == 0 { return }
+    let text: [u8] = topic
+    t.here.clear()
+    t.step += 1
+    t.stand(ROOT)
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), '.')
+        std.mem.swap(mut t.here, mut t.there)
+        t.here.clear()
+        t.step += 1
+        for i in 0..t.there.len() {
+            let at = t.there[i]
+            let p = at.to_u64()
+            if t.parts[p].deep { t.stand(at) }
+            if t.parts[p].one != NONE { t.stand(t.parts[p].one) }
+            if t.table.len() > 0 {
+                let found = t.named_below(at, text[from..to], hash_of(at, text[from..to]))
+                if found != NONE { t.stand(found) }
+            }
+        }
+        if t.here.is_empty() { return }
+        from = to + 1
+    }
+    for i in 0..t.here.len() {
+        let at = t.parts[t.here[i].to_u64()].first
+        while at != NONE {
+            hits.found.push(Subscription { key: t.subs[at.to_u64()].key & ~MARKS, slot: at })
+            at = t.subs[at.to_u64()].next
+        }
+    }
+    if hits.found.len() > 1 { hits.found.sort_by { a, b => a.key.cmp(b.key) } }
+}
+
+/// Adds a part to where the search stands, and the `**` below it, which also stands for nothing.
+priv fn Topics.stand<L>(mut t: Topics<L>, first: u32) {
+    let at = first
+    while at != NONE && t.parts[at.to_u64()].seen != t.step {
+        t.parts[at.to_u64()].seen = t.step
+        t.here.push(at)
+        at = t.parts[at.to_u64()].many
+    }
+}
+
+/// The next listener for a published topic. It leaves out who has unsubscribed by now. A listener
+/// for one event is unsubscribed before you get it.
+pub fn Topics.next<L: std.Copy>(mut t: Topics<L>, mut hits: Hits) -> Option<L> {
+    while hits.at < hits.found.len() {
+        let s = hits.found[hits.at]
+        hits.at += 1
+        if !t.has(s) { continue }
+        // The slot keeps the listener when it is freed, until somebody else subscribes.
+        if (t.subs[s.slot.to_u64()].key & ONCE) != 0 { t.off(s) }
+        return .Some(t.subs[s.slot.to_u64()].call)
+    }
+    .None
+}

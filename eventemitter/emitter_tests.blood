@@ -1,0 +1,467 @@
+/// Tests for `Emitter`, its walk, the ways to emit and `Depth`.
+namespace eventemitter
+
+priv struct Login { name: str }
+
+/// A program whose emitters are part of its state.
+@derive(Bus)
+priv struct App {
+    login: Emitter<fn(mut App, Login) -> ()> = Emitter.new(),
+    save: Emitter<fn(mut App, u64) -> Flow> = Emitter.new(),
+    todo: Queue<u64> = Queue.new(4, .Refuse),
+    log: Vec<str> = [],
+    mine: Listener = NOBODY,
+    depth: Depth = Depth.new(3),
+}
+
+priv fn App.sign_in(mut app: App, e: Login) {
+    let w = app.login.walk()
+    while app.login.next(mut w) is .Some(call) { call(mut app, e) }
+}
+
+priv fn note(mut app: App, e: Login) { app.log.push(e.name.clone()) }
+
+test "Emitter: listeners get the state and the event, in the order they subscribed" {
+    let em: Emitter<fn(mut Vec<u64>, u64) -> ()> = Emitter.new()
+    let seen: Vec<u64> = []
+    assert em.emit(mut seen, 1) == 0 && em.is_empty()
+    em.on { mut v, e => v.push(e) }
+    let double = em.on { mut v, e => v.push(e * 2) }
+    assert em.emit(mut seen, 4) == 2 && seen == [4, 8] && em.len() == 2
+    assert em.has(double) && em.off(double) && !em.off(double) && !em.has(double)
+    assert em.emit(mut seen, 5) == 1 && seen == [4, 8, 5]
+    assert !em.off(NOBODY) && !em.mute(NOBODY)
+}
+
+test "Emitter: priorities, equal ones in order" {
+    let em: Emitter<u32> = Emitter.new()
+    em.add(1)
+    em.add_with(Options { priority: -128 }, 2)
+    em.add_with(Options { priority: 127 }, 3)
+    em.add_with(Options { priority: 5 }, 4)
+    em.add(5)
+    em.add_with(Options { priority: 127 }, 6)
+    em.add_with(Options { priority: 5 }, 7)
+    assert drain(mut em) == [3, 6, 4, 7, 1, 5, 2]
+}
+
+priv fn drain(mut em: Emitter<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let w = em.walk()
+    while em.next(mut w) is .Some(id) { out.push(id) }
+    out
+}
+
+test "Emitter: once is over before the call" {
+    let app = App {}
+    app.login.once { mut app, e => {
+        app.log.push("first ${e.name}, ${app.login.len()} left")
+        app.sign_in(Login { name: "inner" })
+    } }
+    app.sign_in(Login { name: "a" })
+    app.sign_in(Login { name: "b" })
+    assert app.log == ["first a, 0 left"]
+}
+
+test "Emitter: a listener may subscribe, and the new one waits for the next event" {
+    let app = App {}
+    app.login.on { mut app, e => {
+        app.login.on(note)
+        app.log.push("saw ${e.name}")
+    } }
+    app.sign_in(Login { name: "a" })
+    assert app.log == ["saw a"]
+    app.sign_in(Login { name: "b" })
+    assert app.log == ["saw a", "saw b", "b"]
+}
+
+test "Emitter: a new listener with a high priority does not disturb a walk" {
+    let app = App {}
+    app.login.on { mut app, _ => { let _ = app.login.on_with(Options { priority: 9 }, { mut app, _ => app.log.push("high") }) } }
+    app.login.on(note)
+    app.sign_in(Login { name: "a" })
+    assert app.log == ["a"]
+    app.sign_in(Login { name: "b" })
+    assert app.log == ["a", "high", "b"]
+}
+
+test "Emitter: a listener may unsubscribe itself and others, at once" {
+    let app = App {}
+    app.login.on { mut app, _ => { let _ = app.login.off(app.mine) } }
+    app.mine = app.login.on(note)
+    app.login.on { mut app, _ => app.log.push("last") }
+    app.sign_in(Login { name: "a" })
+    assert app.log == ["last"] && app.login.len() == 2
+
+    let app = App {}
+    app.mine = app.login.on { mut app, _ => {
+        app.login.off(app.mine)
+        app.log.push("only once")
+    } }
+    app.login.on(note)
+    app.sign_in(Login { name: "a" })
+    app.sign_in(Login { name: "b" })
+    assert app.log == ["only once", "a", "b"]
+}
+
+test "Emitter: clear ends the event, and later listeners do not get it" {
+    let app = App {}
+    app.login.on { mut app, _ => {
+        app.login.clear()
+        let _ = app.login.on { mut app, _ => app.log.push("new") }
+    } }
+    app.login.on(note)
+    app.sign_in(Login { name: "a" })
+    assert app.log.is_empty() && app.login.len() == 1
+    app.sign_in(Login { name: "b" })
+    assert app.log == ["new"]
+}
+
+test "Emitter: an event inside an event, up to a depth" {
+    let app = App {}
+    app.login.on { mut app, _ => {
+        app.log.push("in ${app.depth.now()}")
+        if !app.depth.enter() { return }
+        app.sign_in(Login { name: "again" })
+        app.depth.leave()
+        app.log.push("out")
+    } }
+    app.sign_in(Login { name: "a" })
+    assert app.log == ["in 0", "in 1", "in 2", "in 3", "out", "out", "out"]
+    assert app.depth.now() == 0
+}
+
+test "Emitter.ask: stops at the first no" {
+    let em: Emitter<fn(mut u64, u64) -> Flow> = Emitter.new()
+    let n: u64 = 0
+    assert em.ask(mut n, 9) is .None
+    em.on { mut n, _ => { n += 1; Flow.Go } }
+    let strict = em.on { mut n, e => { n += 1; if e > 4 { Flow.Stop } else { .Go } } }
+    em.on { mut n, _ => { n += 10; Flow.Go } }
+    assert em.ask(mut n, 3) is .None && n == 12
+    assert em.ask(mut n, 5) == .Some(strict) && n == 14
+}
+
+test "Emitter: before and after, with a change to the event" {
+    // The event is part of the state here, so listeners may change it.
+    let before: Emitter<fn(mut str, ()) -> Flow> = Emitter.new()
+    let after: Emitter<fn(mut Vec<str>, str) -> ()> = Emitter.new()
+    before.on { mut text, _ => { text = text.trim(); Flow.Go } }
+    before.on { mut text, _ => if text.is_empty() { Flow.Stop } else { .Go } }
+    after.on { mut log, text => log.push(text.clone()) }
+    let log: Vec<str> = []
+    for line in [" hi ", "  "] {
+        let text = line.clone()
+        if before.ask(mut text, ()) is .None { after.emit(mut log, text) }
+    }
+    assert log == ["hi"]
+}
+
+@derive(Eq)
+priv struct Broken { why: str }
+
+test "Emitter: listeners that can fail" {
+    let em: Emitter<fn(mut u64, u64) -> Result<(), Broken>> = Emitter.new()
+    em.on { mut n, _ => { n += 1; .Ok(()) } }
+    let bad = em.on { _, e => if e > 4 { .Err(Broken { why: "$e is too much" }) } else { .Ok(()) } }
+    em.on { mut n, _ => { n += 1; .Ok(()) } }
+    let n: u64 = 0
+
+    // Call all of them and collect the errors.
+    let errors: Vec<(Listener, Broken)> = []
+    let w = em.walk()
+    while em.next(mut w) is .Some(call) {
+        if call(mut n, 5) is .Err(e) { errors.push((w.listener(), e.clone())) }
+    }
+    assert n == 2 && errors.len() == 1 && errors[0].0 == bad && errors[0].1.why == "5 is too much"
+
+    // Stop at the first error.
+    let why = try {
+        let w = em.walk()
+        while em.next(mut w) is .Some(call) { call(mut n, 6)? }
+        ""
+    } catch { Broken { why } => why.clone() }
+    assert why == "6 is too much" && n == 3
+}
+
+test "Emitter: conditions, and once waits for the first match" {
+    let em: Emitter<When<u64, u64>> = Emitter.new()
+    em.add_with(Options { once: true }, When { when: { e => e == 4 }, run: { mut n, e => n += e } })
+    em.add(When { when: { e => e % 2 == 0 }, run: { mut n, e => n += e * 100 } })
+    let n: u64 = 0
+    assert em.emit_when(mut n, 3) == 0 && em.len() == 2
+    assert em.emit_when(mut n, 4) == 2 && em.len() == 1 && n == 404
+    assert em.emit_when(mut n, 4) == 1 && n == 804
+}
+
+/// A listener with data of its own.
+@derive(Copy)
+priv struct Near {
+    room: u32,
+    player: u32,
+    hear: fn(mut Vec<str>, u32, str) -> (),
+}
+
+test "Emitter: listeners with data of their own" {
+    let em: Emitter<Near> = Emitter.new()
+    let hear: fn(mut Vec<str>, u32, str) -> () = { mut log, player, text => log.push("$player: $text") }
+    em.add(Near { room: 1, player: 7, hear })
+    em.add(Near { room: 2, player: 8, hear })
+    em.add_with(Options { once: true }, Near { room: 1, player: 9, hear })
+    let log: Vec<str> = []
+    for room in [2u32, 1, 1] {
+        let w = em.walk()
+        while em.next_where(mut w, { l => l.room == room }) is .Some(l) {
+            let hear = l.hear
+            hear(mut log, l.player, "hi")
+        }
+    }
+    assert log == ["8: hi", "7: hi", "9: hi", "7: hi"]
+}
+
+/// Listeners as an enum: no function pointers at all.
+@derive(Copy)
+priv enum Role { Sound, Score { team: u8 } }
+
+test "Emitter: listeners as an enum" {
+    let em: Emitter<Role> = Emitter.new()
+    em.add(.Score { team: 1 })
+    em.add(.Sound)
+    let points: Vec<u64> = [0, 0]
+    let sounds: u64 = 0
+    let w = em.walk()
+    while em.next(mut w) is .Some(part) {
+        match part {
+            .Sound => sounds += 1,
+            .Score { team } => points[team.to_u64()] += 5,
+        }
+    }
+    assert points == [0, 5] && sounds == 1
+}
+
+test "Emitter: groups go together, over a whole bus" {
+    let app = App {}
+    app.login.on(note)
+    app.login.on_with(Options { group: 7 }, note)
+    app.login.on_with(Options { group: 7, priority: 3 }, note)
+    app.login.on_with(Options { group: 8 }, note)
+    app.save.on_with(Options { group: 7 }, { _, _ => Flow.Stop })
+    app.todo.push(3)
+    let s = stats(app)
+    assert s.listeners == 5 && s.most == 4 && s.waiting == 1 && s.lost == 0 && s.bytes > 0
+    assert off_group(mut app, 0) == 0 && off_group(mut app, 9) == 0
+    assert off_group(mut app, 7) == 3 && off_group(mut app, 7) == 0
+    assert app.login.len() == 2 && app.save.is_empty()
+    app.sign_in(Login { name: "a" })
+    assert app.log == ["a", "a"]
+    clear(mut app)
+    assert stats(app).listeners == 0 && app.todo.is_empty()
+    compact(mut app)
+    assert stats(app).bytes == 0
+}
+
+test "Emitter: muted listeners keep their place" {
+    let em: Emitter<u32> = Emitter.new()
+    let a = em.add(1)
+    em.add(2)
+    assert em.mute(a) && drain(mut em) == [2] && em.len() == 2
+    assert em.unmute(a) && drain(mut em) == [1, 2]
+    let once = em.add_with(Options { once: true }, 3)
+    em.mute(once)
+    assert drain(mut em) == [1, 2] && em.has(once)
+    em.unmute(once)
+    assert drain(mut em) == [1, 2, 3] && !em.has(once)
+}
+
+test "Emitter: the subscriptions in order" {
+    let em: Emitter<u32> = Emitter.new()
+    let a = em.add(1)
+    let b = em.add(2)
+    let c = em.add_with(Options { priority: 1, once: true }, 3)
+    let d = em.add(4)
+    em.off(b)
+    let all: Vec<Listener> = []
+    let l = NOBODY
+    while em.after(l) is .Some(next) {
+        all.push(next)
+        l = next
+    }
+    assert all == [c, a, d]
+}
+
+/// What an emitter should do, written the simple way.
+@derive(Copy)
+priv struct Plain {
+    id: u32,
+    l: Listener,
+    priority: i8,
+    once: bool,
+    muted: bool,
+    group: u32,
+}
+
+priv struct Both {
+    em: Emitter<u32> = Emitter.new(),
+    plain: Vec<Plain> = [],
+    /// Every handle there ever was.
+    old: Vec<Listener> = [],
+    ids: u32 = 0,
+    /// Whether the two ever differed.
+    wrong: bool = false,
+}
+
+priv fn Both.find(b: Both, l: Listener) -> Option<u64> {
+    for i in 0..b.plain.len() {
+        if b.plain[i].l == l { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Both.same(mut b: Both, yes: bool) {
+    if !yes { b.wrong = true }
+}
+
+priv fn Both.change(mut b: Both, mut t: std.Tape) {
+    match t.pick(24) {
+        k if k < 9 => {
+            b.ids += 1
+            let o = Options {
+                priority: if t.pick(3) == 0 { t.pick(5).to_i8() - 2 } else { 0 },
+                once: t.pick(4) == 0,
+                group: if t.pick(4) == 0 { t.pick(3).to_u32() } else { 0 },
+            }
+            let l = b.em.add_with(o, b.ids)
+            let at = b.plain.len()
+            while at > 0 && b.plain[at - 1].priority < o.priority { at -= 1 }
+            b.plain.insert(at, Plain { id: b.ids, l, priority: o.priority, once: o.once, muted: false, group: o.group }) ?? ()
+            b.old.push(l)
+        },
+        k if k < 18 => {
+            if b.old.is_empty() { return }
+            let l = b.old[t.pick(b.old.len())]
+            let at = b.find(l)
+            b.same(b.em.has(l) == (at is .Some(_)))
+            b.same(b.em.off(l) == (at is .Some(_)))
+            if at is .Some(i) { b.plain.remove(i) ?? b.plain[i] }
+        },
+        k if k < 21 => {
+            if b.old.is_empty() { return }
+            let l = b.old[t.pick(b.old.len())]
+            let mute = t.pick(2) == 0
+            let at = b.find(l)
+            b.same((if mute { b.em.mute(l) } else { b.em.unmute(l) }) == (at is .Some(_)))
+            if at is .Some(i) { b.plain[i].muted = mute }
+        },
+        21 => {
+            let group = t.pick(3).to_u32()
+            let before = b.plain.len()
+            if group != 0 { b.plain.retain { p => p.group != group } }
+            b.same(b.em.off_group(group) == before - b.plain.len())
+        },
+        22 => {
+            if t.pick(12) == 0 {
+                b.em.clear()
+                b.plain.clear()
+            }
+        },
+        _ => {
+            if t.pick(4) == 0 { Bus.trim(mut b.em) }
+        },
+    }
+    b.same(b.em.len() == b.plain.len())
+}
+
+priv fn Both.emit(mut b: Both, mut t: std.Tape, depth: u64) {
+    let waiting = [p.l for p in b.plain]
+    let at: u64 = 0
+    let w = b.em.walk()
+    while true {
+        let want: Option<u32> = .None
+        while at < waiting.len() && want is .None {
+            if b.find(waiting[at]) is .Some(i) {
+                if !b.plain[i].muted {
+                    want = .Some(b.plain[i].id)
+                    if b.plain[i].once { b.plain.remove(i) ?? b.plain[i] }
+                }
+            }
+            at += 1
+        }
+        let got = b.em.next(mut w)
+        b.same(got == want)
+        if got is .None { break }
+        b.same(w.listener() == waiting[at - 1])
+        for _ in 0..t.pick(3) { b.change(mut t) }
+        if depth < 3 && t.pick(6) == 0 { b.emit(mut t, depth + 1) }
+        // Leaving in the middle does no harm.
+        if t.pick(12) == 0 { return }
+    }
+    b.same(b.em.next(mut w) is .None)
+}
+
+test "Emitter: does what a simple list does, also during events" {
+    verify.property(seed: 1, trials: 400) { mut t =>
+        let b = Both {}
+        for _ in 0..t.pick(12) {
+            for _ in 0..t.pick(8) { b.change(mut t) }
+            b.emit(mut t, 0)
+        }
+        !b.wrong
+    }
+}
+
+test "Emitter: memory stays with the number of listeners" {
+    let em: Emitter<fn(mut u64, u64) -> ()> = Emitter.new()
+    let add: fn(mut u64, u64) -> () = { mut n, e => n += e }
+    let all: Vec<Listener> = []
+    for _ in 0u64..100 { all.push(em.on(add)) }
+    let n: u64 = 0
+    // Subscribing for one event and leaving the loop early must not pile up either.
+    for i in 0u64..20_000 {
+        let k = i * 7 % 100
+        em.off(all[k])
+        all[k] = em.on_with(Options { priority: (i % 3).to_i8() }, add)
+        em.once(add)
+        let w = em.walk()
+        for _ in 0u64..102 { let _ = em.next(mut w) }
+    }
+    assert em.len() == 100 && em.rows.len() <= 202 && em.rows.cap() <= 512
+    let before = std.perf.heap_allocs()
+    for i in 0u64..1000 {
+        em.emit(mut n, i)
+        em.off(all[i % 100])
+        all[i % 100] = em.on(add)
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "Emitter: loops that are left early do not pile up memory" {
+    let em: Emitter<u32> = Emitter.new()
+    for i in 0u32..1000 {
+        em.add_with(Options { once: true }, i)
+        let w = em.walk()
+        assert em.next(mut w) == .Some(i)
+    }
+    assert em.is_empty() && em.rows.len() <= 2
+}
+
+test "Emitter: compact gives back what the unsubscribed held" {
+    let em: Emitter<u64> = Emitter.new()
+    let all = [em.add(i) for i in 0u64..100]
+    for i in 0u64..40 { em.off(all[i]) }
+    assert em.rows.len() == 100
+    compact(mut em)
+    assert stats(em).bytes <= 64 * 16 && em.len() == 60 && em.has(all[99]) && !em.has(all[3])
+}
+
+test "Emitter: sizes" {
+    assert std.mem.size_of<Listener>() == 8
+    assert std.mem.size_of<Row<fn(mut u64, u64) -> ()>>() == 24
+    assert std.mem.size_of<Emitter<fn(mut u64, u64) -> ()>>() == 64
+    let em: Emitter<fn(mut u64, u64) -> ()> = Emitter.new()
+    em.reserve(1000)
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..1000 { em.on { mut n, e => n += e } }
+    assert std.perf.heap_allocs() == before && bytes_of(em) == 24_000
+}
+
+priv fn bytes_of(em: Emitter<fn(mut u64, u64) -> ()>) -> u64 { stats(em).bytes }

@@ -1,0 +1,298 @@
+/// `Emitter`: the listeners of one event, in order, and the walk that visits them.
+namespace eventemitter
+
+// A row's key is, from the top: 8 bits that fall as the priority rises, 52 bits that count the
+// subscriptions, and 4 bits of marks. Keys rise along the rows, so a key finds its row by halving,
+// and one that was removed is never found again.
+priv const MARKS: u64 = 15
+priv const DEAD: u64 = 1
+priv const ONCE: u64 = 2
+priv const MUTED: u64 = 4
+priv const ONE: u64 = 16
+priv const TURN: u64 = 0x00ff_ffff_ffff_fff0
+
+/// Names one subscription. When that is over the handle goes stale: it never reaches a later one.
+/// Keep a handle with its emitter, because two emitters give out equal handles.
+@derive(Copy, Eq, Hash)
+pub struct Listener {
+    priv key: u64,
+}
+
+/// Names no subscription.
+pub const NOBODY: Listener = Listener { key: 0 }
+
+/// How to subscribe. Leave out what you do not need: `eventemitter.Options { once: true }`.
+@derive(Copy)
+pub struct Options {
+    /// Higher goes first. Equal priorities go in the order they subscribed.
+    pub priority: i8 = 0,
+    /// Unsubscribes after the first event.
+    pub once: bool = false,
+    /// A number of your choice for [[Emitter.off_group]]. 0 is no group.
+    pub group: u32 = 0,
+}
+
+@derive(Copy)
+priv struct Row<L> {
+    priv key: u64,
+    priv call: L,
+}
+
+/// The listeners of one event, in the order they are called.
+///
+/// `L` is what a listener is. Usually it is a function that gets your state and the event, such
+/// as `eventemitter.Emitter<fn(mut App, Login) -> ()>`. It can also be a struct, to give a function
+/// some data of its own, or an enum you `match` on.
+///
+/// A listener costs its own size and 8 bytes. Subscribing adds to the end unless a priority asks
+/// for a place further up, and unsubscribing takes a search by halves.
+pub struct Emitter<L> {
+    priv rows: Vec<Row<L>>,
+    /// The group of each row. Empty until somebody uses a group.
+    priv groups: Vec<u32>,
+    priv turn: u64,
+    priv dead: u32,
+    /// Counts the changes that move rows.
+    priv moves: u32,
+}
+
+/// An emitter without listeners. It holds no memory yet.
+pub fn Emitter.new<L>() -> Emitter<L> {
+    Emitter { rows: [], groups: [], turn: ONE, dead: 0, moves: 0 }
+}
+
+/// Subscribes `listener`, after all others of priority 0. For functions there are also
+/// [[Emitter.on]] and [[Emitter.once]], which take a closure.
+pub fn Emitter.add<L: std.Copy>(mut em: Emitter<L>, listener: L) -> Listener {
+    em.add_with(Options {}, listener)
+}
+
+/// Subscribes `listener` with a priority, a group or for one event.
+pub fn Emitter.add_with<L: std.Copy>(mut em: Emitter<L>, options: Options, listener: L) -> Listener {
+    assert em.turn < TURN
+    em.tidy()
+    let rank = (127 - options.priority.to_i64()).to_u64()
+    let key = (rank << 56) | em.turn
+    em.turn += ONE
+    let n = em.rows.len()
+    let at = if n == 0 || em.rows[n - 1].key < key { n } else { em.place(key) }
+    if options.group != 0 && em.groups.is_empty() { for _ in 0..n { em.groups.push(0) } }
+    let row = Row { key: if options.once { key | ONCE } else { key }, call: listener.clone() }
+    if at == n {
+        em.rows.push(row)
+        if options.group != 0 || !em.groups.is_empty() { em.groups.push(options.group) }
+    } else {
+        em.rows.insert_copy(at, row) ?? ()
+        if !em.groups.is_empty() { em.groups.insert_copy(at, options.group) ?? () }
+        em.moves = em.moves.wrapping_add(1)
+    }
+    Listener { key }
+}
+
+/// The first row whose key is not below `key`.
+priv fn Emitter.place<L>(em: Emitter<L>, key: u64) -> u64 {
+    let from: u64 = 0
+    let n = em.rows.len()
+    while n > 0 {
+        let half = n / 2
+        if em.rows[from + half].key < key {
+            from += half + 1
+            n -= half + 1
+        } else {
+            n = half
+        }
+    }
+    from
+}
+
+/// The row of a subscription that is not over.
+priv fn Emitter.find<L>(em: Emitter<L>, l: Listener) -> Option<u64> {
+    let at = em.place(l.key)
+    if at < em.rows.len() && (em.rows[at].key & ~(ONCE | MUTED)) == l.key { .Some(at) } else { .None }
+}
+
+/// Unsubscribes. Returns `false`, and does nothing, when that already happened.
+///
+/// It takes effect at once, also for an event that is on its way.
+pub fn Emitter.off<L>(mut em: Emitter<L>, l: Listener) -> bool {
+    let .Some(at) = em.find(l) else { return false }
+    if at + 1 == em.rows.len() {
+        em.rows.truncate(at)
+        em.groups.truncate(at)
+        em.moves = em.moves.wrapping_add(1)
+        em.tidy()
+        return true
+    }
+    em.rows[at].key |= DEAD
+    em.dead += 1
+    em.tidy()
+    true
+}
+
+/// Unsubscribes everybody of a group and returns how many that were. It looks at every listener.
+pub fn Emitter.off_group<L>(mut em: Emitter<L>, group: u32) -> u64 {
+    if group == 0 { return 0 }
+    let gone: u32 = 0
+    for i in 0..em.groups.len() {
+        if em.groups[i] == group && (em.rows[i].key & DEAD) == 0 {
+            em.rows[i].key |= DEAD
+            gone += 1
+        }
+    }
+    em.dead += gone
+    em.tidy()
+    gone.to_u64()
+}
+
+/// Unsubscribes everybody and keeps the memory for reuse.
+pub fn Emitter.clear<L>(mut em: Emitter<L>) {
+    em.rows.clear()
+    em.groups.clear()
+    em.dead = 0
+    em.moves = em.moves.wrapping_add(1)
+}
+
+/// Takes out the rows of the unsubscribed once they are more than half, so each of them is paid
+/// for by the subscriptions before it.
+priv fn Emitter.tidy<L>(mut em: Emitter<L>) {
+    if em.dead.to_u64() * 2 > em.rows.len() { em.sweep() }
+}
+
+@inline(never)
+priv fn Emitter.sweep<L>(mut em: Emitter<L>) {
+    if !em.groups.is_empty() {
+        let to: u64 = 0
+        for i in 0..em.rows.len() {
+            if (em.rows[i].key & DEAD) != 0 { continue }
+            let group = em.groups[i]
+            em.groups[to] = group
+            to += 1
+        }
+        em.groups.truncate(to)
+    }
+    em.rows.retain { r => (r.key & DEAD) == 0 }
+    em.dead = 0
+    em.moves = em.moves.wrapping_add(1)
+}
+
+/// Whether the subscription is not over.
+pub fn Emitter.has<L>(em: Emitter<L>, l: Listener) -> bool { em.find(l) is .Some(_) }
+
+/// The number of listeners, with the muted ones.
+pub fn Emitter.len<L>(em: Emitter<L>) -> u64 { em.rows.len() - em.dead.to_u64() }
+
+pub fn Emitter.is_empty<L>(em: Emitter<L>) -> bool { em.len() == 0 }
+
+/// Leaves a listener out until [[Emitter.unmute]]; it keeps its place. Returns `false` when the
+/// subscription is over.
+pub fn Emitter.mute<L>(mut em: Emitter<L>, l: Listener) -> bool {
+    let .Some(at) = em.find(l) else { return false }
+    em.rows[at].key |= MUTED
+    true
+}
+
+/// Lets a muted listener hear events again. Returns `false` when the subscription is over.
+pub fn Emitter.unmute<L>(mut em: Emitter<L>, l: Listener) -> bool {
+    let .Some(at) = em.find(l) else { return false }
+    em.rows[at].key &= ~MUTED
+    true
+}
+
+/// Makes room for `more` listeners, so that subscribing them does not allocate.
+pub fn Emitter.reserve<L>(mut em: Emitter<L>, more: u64) { em.rows.reserve(more) }
+
+/// Steps through the subscriptions in order without calling anybody: start with [[NOBODY]], and
+/// `.None` ends it. Each step takes a search by halves.
+pub fn Emitter.after<L>(em: Emitter<L>, l: Listener) -> Option<Listener> {
+    let at = if l.key == 0 { 0 } else { em.place(l.key + ONE) }
+    while at < em.rows.len() && (em.rows[at].key & DEAD) != 0 { at += 1 }
+    if at < em.rows.len() { .Some(Listener { key: em.rows[at].key & ~MARKS }) } else { .None }
+}
+
+/// One event on its way through the listeners of an [[Emitter]]. It borrows nothing, so between
+/// two steps you and your listeners may use the emitter for anything, also for another walk.
+@derive(Copy)
+pub struct Walk {
+    priv at: u64,
+    priv end: u64,
+    priv last: u64,
+    /// The first subscription that is too late for this event.
+    priv until: u64,
+    priv moves: u32,
+    /// Whether rows have moved since the start, so that later subscriptions may be among them.
+    priv moved: bool,
+}
+
+/// Starts an event. Call each listener [[Emitter.next]] returns:
+///
+/// ```blood
+/// let walk = app.logins.walk()
+/// while app.logins.next(mut walk) is .Some(call) { call(mut app, login) }
+/// ```
+@inline
+pub fn Emitter.walk<L>(em: Emitter<L>) -> Walk {
+    Walk { at: 0, end: em.rows.len(), last: 0, until: em.turn, moves: em.moves, moved: false }
+}
+
+/// The next listener for the event of `w`, or `.None` after the last.
+///
+/// It leaves out who subscribed after the event started, and who has unsubscribed by now. A
+/// listener for one event is unsubscribed before you get it. You may leave the loop at any time.
+@inline
+pub fn Emitter.next<L: std.Copy>(mut em: Emitter<L>, mut w: Walk) -> Option<L> {
+    if w.moves != em.moves { em.resume(mut w) }
+    while w.at < w.end {
+        let i = w.at
+        let key = em.rows[i].key
+        w.at = i + 1
+        if (key & MARKS) != 0 || w.moved {
+            if (key & (DEAD | MUTED)) != 0 || (key & TURN) >= w.until { continue }
+            if (key & ONCE) != 0 {
+                em.rows[i].key = key | DEAD
+                em.dead += 1
+            }
+        }
+        w.last = key
+        return .Some(em.rows[i].call)
+    }
+    if em.dead > 0 { em.tidy() }
+    .None
+}
+
+/// Like [[Emitter.next]], for the listeners `wants` accepts. The others are left out and, if they
+/// wait for one event, go on waiting.
+@inline
+pub fn Emitter.next_where<L: std.Copy>(mut em: Emitter<L>, mut w: Walk, wants: L -> bool) -> Option<L> {
+    if w.moves != em.moves { em.resume(mut w) }
+    while w.at < w.end {
+        let i = w.at
+        let key = em.rows[i].key
+        w.at = i + 1
+        if (key & (DEAD | MUTED)) != 0 || (key & TURN) >= w.until || !wants(em.rows[i].call) { continue }
+        if (key & ONCE) != 0 {
+            em.rows[i].key = key | DEAD
+            em.dead += 1
+        }
+        w.last = key
+        return .Some(em.rows[i].call)
+    }
+    if em.dead > 0 { em.tidy() }
+    .None
+}
+
+/// Finds the place of a walk again after rows have moved.
+@inline(never)
+priv fn Emitter.resume<L>(em: Emitter<L>, mut w: Walk) {
+    w.at = if w.last == 0 { 0 } else { em.place((w.last | MARKS) + 1) }
+    w.end = em.rows.len()
+    w.moves = em.moves
+    w.moved = true
+}
+
+/// The subscription [[Emitter.next]] returned last, for example to unsubscribe it or to name it in
+/// a log.
+@inline
+pub fn Walk.listener(w: Walk) -> Listener { Listener { key: w.last & ~MARKS } }
+
+/// Takes out the rows of the unsubscribed now.
+priv fn squeeze<L>(mut em: Emitter<L>) { em.sweep() }

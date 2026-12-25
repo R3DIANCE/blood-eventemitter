@@ -1,0 +1,194 @@
+/// Tests for `Topics`.
+namespace eventemitter
+
+/// The ids of the listeners of `topic`, in order.
+priv fn heard(mut t: Topics<u32>, topic: str) -> Vec<u32> {
+    let hits = Hits.new()
+    t.publish(topic, mut hits)
+    let out: Vec<u32> = []
+    while t.next(mut hits) is .Some(id) { out.push(id) }
+    out
+}
+
+test "Topics: exact names, one part and any number of parts" {
+    let t: Topics<u32> = Topics.new()
+    assert heard(mut t, "user").is_empty()
+    t.add("user.42.created", 1)?
+    t.add("user.*.created", 2)?
+    t.add("user.**", 3)?
+    t.add("**", 4)?
+    t.add("**.created", 5)?
+    t.add("user.**.created", 6)?
+    t.add("*", 7)?
+    assert heard(mut t, "user.42.created") == [1, 2, 3, 4, 5, 6]
+    assert heard(mut t, "user.7.created") == [2, 3, 4, 5, 6]
+    assert heard(mut t, "user") == [3, 4, 7]
+    assert heard(mut t, "user.created") == [3, 4, 5, 6]
+    assert heard(mut t, "user.1.2.3.created") == [3, 4, 5, 6]
+    assert heard(mut t, "User.42.created") == [4, 5]
+    assert heard(mut t, "created") == [4, 5, 7]
+    assert heard(mut t, "") == [4, 7]
+    assert heard(mut t, "a..b") == [4]
+    // Stars in a topic are ordinary text.
+    assert heard(mut t, "user.*.created") == [2, 3, 4, 5, 6]
+}
+
+test "Topics: a pattern counts once however many ways it matches" {
+    let t: Topics<u32> = Topics.new()
+    t.add("**.**.a.**", 1)?
+    assert heard(mut t, "a.a.a.a") == [1] && heard(mut t, "b.b").is_empty()
+}
+
+test "Topics: patterns that are refused" {
+    let t: Topics<u32> = Topics.new()
+    for bad in ["", ".", "a.", ".a", "a..b"] {
+        assert (try t.add(bad, 1)) is .Err(BadPattern.EmptyPart)
+    }
+    for bad in ["a*", "*a", "***", "a.b*.c", "*x*"] {
+        assert (try t.add(bad, 1)) is .Err(BadPattern.StarInPart)
+    }
+    let long = "a"
+    for _ in 1..MOST_PARTS { long.push(".a") }
+    t.add(long, 1)?
+    assert heard(mut t, long) == [1]
+    long.push(".a")
+    assert (try t.add(long, 1)) is .Err(BadPattern.TooLong)
+    assert heard(mut t, long).is_empty() && t.len() == 1
+}
+
+priv struct Server {
+    topics: Topics<fn(mut Server, str, u64) -> ()> = Topics.new(),
+    log: Vec<str> = [],
+    later: Option<Subscription> = .None,
+}
+
+priv fn Server.publish(mut s: Server, topic: str, e: u64) {
+    let hits = Hits.new()
+    s.topics.publish(topic, mut hits)
+    while s.topics.next(mut hits) is .Some(call) { call(mut s, topic, e) }
+}
+
+test "Topics: listeners may subscribe, unsubscribe and publish" {
+    let s = Server {}
+    s.topics.on_with("job.*", Options { once: true }, { mut s, topic, e => {
+        s.log.push("once $topic $e")
+        s.publish("job.inner", e + 1)
+        if s.later is .Some(l) { s.topics.off(l) }
+        let _ = s.topics.on("job.**", { mut s, topic, _ => s.log.push("new $topic") }) catch { BadPattern.EmptyPart | BadPattern.StarInPart | BadPattern.TooLong => return }
+    } })?
+    s.later = .Some(s.topics.on("job.start", { mut s, _, _ => s.log.push("never") })?)
+    s.topics.on_with("**", Options { priority: -1 }, { mut s, topic, _ => s.log.push("all $topic") })?
+    s.publish("job.start", 1)
+    assert s.log == ["once job.start 1", "all job.inner", "all job.start"]
+    s.log.clear()
+    s.publish("job.x", 1)
+    assert s.log == ["new job.x", "all job.x"]
+}
+
+/// Whether a pattern matches, written the simple way.
+priv fn fits(pattern: [str], topic: [str]) -> bool {
+    if pattern.len() == 0 { return topic.len() == 0 }
+    if pattern[0] == "**" {
+        for i in 0..topic.len() + 1 {
+            if fits(pattern[1..], topic[i..]) { return true }
+        }
+        return false
+    }
+    topic.len() > 0 && (pattern[0] == "*" || pattern[0] == topic[0]) && fits(pattern[1..], topic[1..])
+}
+
+priv struct PlainSub {
+    id: u32,
+    s: Subscription,
+    pattern: Vec<str>,
+    priority: i8,
+    once: bool,
+    group: u32,
+}
+
+priv fn some_name(mut t: std.Tape, words: [str]) -> str {
+    let out = ""
+    for i in 0..t.pick(4) + 1 {
+        if i > 0 { out.push(".") }
+        out.push(words[t.pick(words.len())])
+    }
+    out
+}
+
+test "Topics: finds what trying every pattern finds, and gives back every part" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let topics: Topics<u32> = Topics.new()
+        let plain: Vec<PlainSub> = []
+        let old: Vec<Subscription> = []
+        let right = true
+        for id in 0..t.pick(60).to_u32() {
+            match t.pick(8) {
+                k if k < 4 => {
+                    let pattern = some_name(mut t, ["a", "b", "c", "*", "**"])
+                    let o = Options { priority: t.pick(3).to_i8(), once: t.pick(5) == 0, group: t.pick(3).to_u32() }
+                    let s = topics.add_with(pattern, o, id) catch { _ => return false }
+                    if old.contains(s) { right = false }
+                    old.push(s)
+                    plain.push(PlainSub { id, s, pattern: pattern.split("."), priority: o.priority, once: o.once, group: o.group })
+                },
+                k if k < 6 => {
+                    if old.len() > 0 {
+                        let s = old[t.pick(old.len())]
+                        let before = plain.len()
+                        plain.retain { p => p.s != s }
+                        if topics.has(s) != (plain.len() < before) { right = false }
+                        if topics.off(s) != (plain.len() < before) { right = false }
+                    }
+                },
+                6 => {
+                    let group = t.pick(3).to_u32()
+                    let before = plain.len()
+                    if group != 0 { plain.retain { p => p.group != group } }
+                    if topics.off_group(group) != before - plain.len() { right = false }
+                },
+                _ => (),
+            }
+            let topic = some_name(mut t, ["a", "b", "c", "d"])
+            let words = topic.split(".")
+            let want: Vec<u32> = []
+            for priority in [2i8, 1, 0] {
+                for p in plain {
+                    if p.priority == priority && fits(p.pattern, words) { want.push(p.id) }
+                }
+            }
+            plain.retain { p => !(p.once && fits(p.pattern, words)) }
+            if heard(mut topics, topic) != want || topics.len() != plain.len() { right = false }
+        }
+        topics.clear()
+        // Only the root is left: every other part is free to use again.
+        let free: u64 = 0
+        let at = topics.free_part
+        while at != NONE {
+            free += 1
+            at = topics.parts[at.to_u64()].first
+        }
+        right && topics.named == 0 && topics.is_empty() && (topics.parts.is_empty() || (free + 1 == topics.parts.len() && topics.parts[0].users == 0))
+    }
+}
+
+test "Topics: warm, nothing allocates, and memory stays with the number of patterns" {
+    let t: Topics<u32> = Topics.new()
+    let hits = Hits.new()
+    let subs: Vec<Subscription> = []
+    for i in 0u32..500 { subs.push(t.add("room.$i.*", i)?) }
+    for i in 0u32..20_000 {
+        let k = (i % 500).to_u64()
+        t.off(subs[k])
+        subs[k] = t.add("room.${i % 977}.*", i)?
+    }
+    assert t.len() == 500 && t.subs.len() <= 501 && t.parts.len() <= 1005
+    let topics = ["room.${19_999u32 % 977}.say", "room.1.say", "nowhere"]
+    let found: u64 = 0
+    for topic in topics { t.publish(topic, mut hits) }
+    let before = std.perf.heap_allocs()
+    for i in 0u64..3000 {
+        t.publish(topics[i % 3], mut hits)
+        while t.next(mut hits) is .Some(_) { found += 1 }
+    }
+    assert std.perf.heap_allocs() == before && found >= 1000
+}

@@ -1,0 +1,135 @@
+/// The shorter examples of the README, in a namespace of their own as in any other project.
+namespace readme
+
+@derive(Copy)
+priv struct Near { room: u32, player: u32, hear: fn(mut World, u32, str) -> () }
+
+priv struct World {
+    chat: eventemitter.Emitter<Near> = eventemitter.Emitter.new(),
+    log: Vec<str> = [],
+}
+
+priv fn show_text(mut w: World, player: u32, text: str) { w.log.push("$player $text") }
+
+test "README: listeners with data" {
+    let world = World {}
+    let room: u32 = 1
+    let text = "hi"
+    world.chat.add(Near { room: 1, player: 7, hear: show_text })
+    world.chat.add(Near { room: 2, player: 8, hear: show_text })
+    let walk = world.chat.walk()
+    while world.chat.next_where(mut walk, { l => l.room == room }) is .Some(l) {
+        let hear = l.hear
+        hear(mut world, l.player, text)
+    }
+    assert world.log == ["7 hi"]
+}
+
+priv struct Order { id: u64 }
+priv struct Draft { text: str }
+@derive(Eq)
+priv struct Unsaved { why: str }
+
+@derive(eventemitter.Bus)
+priv struct App {
+    on_login: eventemitter.Emitter<fn(mut App, str) -> ()> = eventemitter.Emitter.new(),
+    on_save: eventemitter.Emitter<fn(mut App, Draft) -> Result<(), Unsaved>> = eventemitter.Emitter.new(),
+    topics: eventemitter.Topics<fn(mut App, str, Order) -> ()> = eventemitter.Topics.new(),
+    log: Vec<str> = [],
+}
+
+priv fn greet(mut app: App, name: str) { app.log.push("hi $name") }
+priv fn ship(mut app: App, _topic: str, o: Order) { app.log.push("ship ${o.id}") }
+priv fn audit(mut app: App, topic: str, _o: Order) { app.log.push("audit $topic") }
+
+test "README: subscribing" {
+    let app = App {}
+    let l = app.on_login.on(greet)
+    app.on_login.once(greet)
+    app.on_login.on_with(eventemitter.Options { priority: 10, group: 7 }, greet)
+    assert eventemitter.stats(app).listeners == 3 && eventemitter.stats(app).most == 3
+    assert app.on_login.mute(l) && app.on_login.off(l) && !app.on_login.off(l)
+    assert eventemitter.off_group(mut app, 7) == 1 && app.on_login.len() == 1
+}
+
+test "README: listeners that say no or fail" {
+    let before_save: eventemitter.Emitter<fn(mut Draft, ()) -> eventemitter.Flow> = eventemitter.Emitter.new()
+    before_save.on { mut draft, _ => if draft.text.is_empty() { eventemitter.Flow.Stop } else { .Go } }
+    let draft = Draft { text: "" }
+    assert before_save.ask(mut draft, ()) is .Some(_)
+
+    let app = App {}
+    let event = Draft { text: "x" }
+    app.on_save.on { _, _ => .Err(Unsaved { why: "disk full" }) }
+    app.on_save.on { mut app, d => { app.log.push(d.text.clone()); .Ok(()) } }
+    let errors: Vec<Unsaved> = []
+    let walk = app.on_save.walk()
+    while app.on_save.next(mut walk) is .Some(call) {
+        if call(mut app, event) is .Err(e) { errors.push(e.clone()) }
+    }
+    assert errors.len() == 1 && errors[0].why == "disk full" && app.log == ["x"]
+}
+
+test "README: topics" {
+    let app = App {}
+    let event = Order { id: 42 }
+    app.topics.on("order.*.paid", ship)?
+    app.topics.on("order.**", audit)?
+    let hits = eventemitter.Hits.new()
+    app.topics.publish("order.42.paid", mut hits)
+    while app.topics.next(mut hits) is .Some(call) { call(mut app, "order.42.paid", event) }
+    assert app.log == ["ship 42", "audit order.42.paid"]
+}
+
+test "README: later" {
+    let search: eventemitter.Debounce<str> = eventemitter.Debounce.with_most(300, 2000)
+    search.push(1000, "blo")
+    search.push(1100, "blood")
+    assert search.poll(1399) is .None && search.poll(1400) == .Some("blood")
+    let delay: eventemitter.Delay<str> = eventemitter.Delay.new()
+    let timer = delay.add(5000, "job")
+    delay.add(6000, "other")
+    assert delay.cancel(timer) == .Some("job") && delay.due(5500) is .None && delay.wake() == .Some(6000)
+}
+
+priv struct Cart {
+    price: u64 = 5,
+    count: u64 = 2,
+    sum: u64 = 0,
+    tax: u64 = 0,
+    shown: Vec<u64> = [],
+}
+
+priv fn Cart.set_sum(mut c: Cart, to: u64) -> bool {
+    let news = c.sum != to
+    c.sum = to
+    news
+}
+
+priv fn Cart.set_tax(mut c: Cart, to: u64) -> bool {
+    let news = c.tax != to
+    c.tax = to
+    news
+}
+
+priv fn show_total(mut c: Cart) -> bool {
+    c.shown.push(c.sum + c.tax)
+    false
+}
+
+test "README: derived state" {
+    let graph: eventemitter.Graph<Cart> = eventemitter.Graph.new()
+    let cart = Cart {}
+    let price = graph.source()
+    let count = graph.source()
+    let sum = graph.derive([price, count], { mut c => c.set_sum(c.price * c.count) })
+    let tax = graph.derive([sum], { mut c => c.set_tax(c.sum / 10) })
+    graph.derive([sum, tax], show_total)
+    graph.run(mut cart)
+    cart.price = 10
+    cart.count = 3
+    graph.touch(price)
+    graph.touch(count)
+    graph.run(mut cart)
+    assert cart.shown == [11, 33]
+}

@@ -1,0 +1,31 @@
+/// `Depth`: a limit for events that cause events.
+namespace eventemitter
+
+/// Counts how many events are inside one another, over as many emitters as you like.
+///
+/// ```blood
+/// if !app.depth.enter() { return }
+/// // .. walk ..
+/// app.depth.leave()
+/// ```
+@derive(Copy)
+pub struct Depth {
+    priv now: u32,
+    priv most: u32,
+}
+
+/// Allows `most` events inside one another.
+pub fn Depth.new(most: u32) -> Depth { Depth { now: 0, most } }
+
+/// Goes one deeper, or returns `false` at the limit. Then do not call [[Depth.leave]].
+pub fn Depth.enter(mut d: Depth) -> bool {
+    if d.now >= d.most { return false }
+    d.now += 1
+    true
+}
+
+/// Goes back up.
+pub fn Depth.leave(mut d: Depth) { d.now -= 1 }
+
+/// How deep it is now.
+pub fn Depth.now(d: Depth) -> u32 { d.now }

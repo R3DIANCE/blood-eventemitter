@@ -1,0 +1,73 @@
+/// Calling the listeners of an [[Emitter]] of functions, when your state is not where the emitter
+/// is. When it is, use [[Emitter.walk]].
+namespace eventemitter
+
+/// What a listener that has a say answers.
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    /// The next listener is asked.
+    Go,
+    /// No further listener is asked.
+    Stop,
+}
+
+/// Subscribes a function or a closure that captures nothing. What it works on is its first
+/// parameter, your state, and the event is the second. It is called after all others of priority 0.
+pub fn Emitter.on<C, E, R>(mut em: Emitter<fn(mut C, E) -> R>, call: fn(mut C, E) -> R) -> Listener {
+    em.add_with(Options {}, call)
+}
+
+/// Subscribes a function for the next event only.
+pub fn Emitter.once<C, E, R>(mut em: Emitter<fn(mut C, E) -> R>, call: fn(mut C, E) -> R) -> Listener {
+    em.add_with(Options { once: true }, call)
+}
+
+/// Subscribes a function with a priority, a group or for one event.
+pub fn Emitter.on_with<C, E, R>(mut em: Emitter<fn(mut C, E) -> R>, options: Options, call: fn(mut C, E) -> R) -> Listener {
+    em.add_with(options, call)
+}
+
+/// Calls every listener with `state` and `event`, and returns how many that were. What they
+/// answer is ignored.
+///
+/// The listeners cannot reach the emitter, so nobody can subscribe or emit in between.
+pub fn Emitter.emit<C: Storable, E, R>(mut em: Emitter<fn(mut C, E) -> R>, mut state: C, event: E) -> u64 {
+    let n: u64 = 0
+    let w = em.walk()
+    while em.next(mut w) is .Some(call) {
+        let _ = call(mut state, event)
+        n += 1
+    }
+    n
+}
+
+/// Calls the listeners until one answers [[Flow.Stop]], and returns that one. The ones after it do
+/// not hear of the event.
+pub fn Emitter.ask<C: Storable, E>(mut em: Emitter<fn(mut C, E) -> Flow>, mut state: C, event: E) -> Option<Listener> {
+    let w = em.walk()
+    while em.next(mut w) is .Some(call) {
+        if call(mut state, event) == .Stop { return .Some(w.listener()) }
+    }
+    .None
+}
+
+/// A listener with a condition: `run` is called for events that `when` accepts. Subscribed with
+/// [[Options]] `once` it waits for the first such event.
+@derive(Copy)
+pub struct When<C, E> {
+    pub when: fn(E) -> bool,
+    pub run: fn(mut C, E) -> (),
+}
+
+/// Calls every listener whose condition accepts the event, and returns how many that were.
+pub fn Emitter.emit_when<C: Storable, E>(mut em: Emitter<When<C, E>>, mut state: C, event: E) -> u64 {
+    let n: u64 = 0
+    let w = em.walk()
+    while em.next_where(mut w, { l => { let when = l.when
+        when(event) } }) is .Some(l) {
+        let run = l.run
+        run(mut state, event)
+        n += 1
+    }
+    n
+}

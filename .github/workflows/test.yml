@@ -1,0 +1,36 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.23
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Blood's own installer, from the tag it installs. It checks the archive against SHA256SUMS.txt.
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      - run: blood check
+      - run: blood test
+      - run: blood test --release
+      # The package as other projects get it: added as a dependency, where stricter rules apply.
+      - name: Check a project that adds this commit, and run the program of the README in it
+        if: github.event_name == 'push'
+        run: |
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > package.blood
+          printf 'namespace app\nfn main() {}\n' > main.blood
+          blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path eventemitter --name eventemitter
+          grep -q "$GITHUB_SHA" package.blood
+          sh "$GITHUB_WORKSPACE/tools/readme.sh" "$GITHUB_WORKSPACE/eventemitter/README.md"
+          blood check

@@ -1,0 +1,134 @@
+/// Events that wait: [[Queue]], [[Latest]] and [[Frame]].
+namespace eventemitter
+
+/// What a full [[Queue]] does with one event more.
+@derive(Copy, Eq, Show)
+pub enum Full {
+    /// The new event is refused: [[Queue.push]] returns `false`.
+    Refuse,
+    /// The oldest event makes room and is lost.
+    DropOldest,
+}
+
+/// Events in the order they came, up to a limit.
+///
+/// Put events here during an event, and nobody has to reckon with one that starts inside another.
+pub struct Queue<E> {
+    priv items: std.VecDeque<E>,
+    priv limit: u64,
+    priv lost: u64,
+    priv full: Full,
+}
+
+/// A queue for up to `limit` events, at least 1. It allocates only while it grows.
+pub fn Queue.new<E>(limit: u64, full: Full) -> Queue<E> {
+    Queue { items: std.VecDeque.new(), limit: std.num.max(limit, 1), lost: 0, full }
+}
+
+/// Adds an event. `false` means that the queue was full and refused it.
+pub fn Queue.push<E>(mut q: Queue<E>, move event: E) -> bool {
+    if q.items.len() == q.limit {
+        q.lost += 1
+        if q.full == .Refuse { return false }
+        let _ = q.items.pop_front()
+    }
+    q.items.push_back(move event)
+    true
+}
+
+/// Takes the oldest event.
+@inline
+pub fn Queue.pop<E>(mut q: Queue<E>) -> Option<E> { q.items.pop_front() }
+
+/// Takes the oldest event while `left`, which starts as [[Queue.len]], is above 0. So a loop ends
+/// even if listeners go on adding events, and those wait for the next loop:
+///
+/// ```blood
+/// let left = app.todo.len()
+/// while app.todo.pop_some(mut left) is .Some(event) { app.emit(event) }
+/// ```
+pub fn Queue.pop_some<E>(mut q: Queue<E>, mut left: u64) -> Option<E> {
+    if left == 0 { return .None }
+    left -= 1
+    q.pop()
+}
+
+pub fn Queue.len<E>(q: Queue<E>) -> u64 { q.items.len() }
+pub fn Queue.is_empty<E>(q: Queue<E>) -> bool { q.items.is_empty() }
+
+/// How many events were refused or dropped so far.
+pub fn Queue.lost<E>(q: Queue<E>) -> u64 { q.lost }
+
+/// Drops all events and keeps the memory. They do not count as lost.
+pub fn Queue.clear<E>(mut q: Queue<E>) { q.items.clear() }
+
+/// Events of which only the latest for each key matters, such as the position of each player.
+///
+/// An event replaces a waiting one of the same key and takes its place in the order, so no key
+/// can push the others back.
+pub struct Latest<K, E> {
+    priv waiting: Map<K, E>,
+    priv order: Queue<K>,
+}
+
+/// Holds events for up to `limit` different keys, at least 1.
+pub fn Latest.new<K: std.Eq + std.Hash, E>(limit: u64) -> Latest<K, E> {
+    Latest { waiting: Map.new(), order: Queue.new(limit, .Refuse) }
+}
+
+/// Adds an event or replaces the one waiting for `key`. `false` means that `key` is one too many.
+pub fn Latest.push<K: std.Eq + std.Hash + std.Clone + Storable, E: Storable>(mut q: Latest<K, E>, key: K, move event: E) -> bool {
+    if !q.waiting.contains(key) && !q.order.push(key.clone()) { return false }
+    q.waiting.insert(key.clone(), move event)
+    true
+}
+
+/// Takes the event of the key that has waited longest.
+pub fn Latest.pop<K: std.Eq + std.Hash + Storable, E: Storable>(mut q: Latest<K, E>) -> Option<E> {
+    let .Some(key) = q.order.pop() else { return .None }
+    q.waiting.remove(key)
+}
+
+/// The number of keys with an event.
+pub fn Latest.len<K, E>(q: Latest<K, E>) -> u64 { q.order.len() }
+pub fn Latest.is_empty<K, E>(q: Latest<K, E>) -> bool { q.order.is_empty() }
+
+/// How many events were refused for lack of room. Replaced ones do not count.
+pub fn Latest.lost<K, E>(q: Latest<K, E>) -> u64 { q.order.lost() }
+
+/// Drops all events. They do not count as lost.
+pub fn Latest.clear<K, E>(mut q: Latest<K, E>) {
+    q.waiting.clear()
+    q.order.clear()
+}
+
+/// Events that everybody can read for one frame, tick or step.
+///
+/// What is sent during a frame can be read after the next [[Frame.flip]], by any number of
+/// readers and in whatever order they run. There is no listener to call.
+pub struct Frame<E> {
+    priv incoming: Vec<E>,
+    priv current: Vec<E>,
+}
+
+pub fn Frame.new<E>() -> Frame<E> { Frame { incoming: [], current: [] } }
+
+/// Sends an event, to be read after the next flip.
+@inline
+pub fn Frame.send<E>(mut f: Frame<E>, move event: E) { f.incoming.push(move event) }
+
+/// Starts a new frame: drops the events that were readable and makes the sent ones readable.
+pub fn Frame.flip<E: Storable>(mut f: Frame<E>) {
+    f.current.clear()
+    std.mem.swap(mut f.incoming, mut f.current)
+}
+
+/// The events of this frame, oldest first.
+@inline
+pub fn Frame.read<E>(f: Frame<E>) -> [E] { f.current.view_of() }
+
+/// Drops every event, sent or readable, and keeps the memory.
+pub fn Frame.clear<E>(mut f: Frame<E>) {
+    f.incoming.clear()
+    f.current.clear()
+}
