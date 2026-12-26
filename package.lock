@@ -10,6 +10,16 @@ Lock {
       path: "pkg/core"
     }
     LockedDep {
+      name: "net"
+      url: "https://github.com/R3DIANCE/blood-net.git"
+      version: "0.1.1"
+      ref: "refs/tags/v0.1.1"
+      commit: "f1b112d92eb046fcb12f99e0ee6067c3681f9b93"
+      hash: "blake3:20c61aa6ae460a330c64e2ec2b8cc6da6e2652b74832c316479568ad1ae5f044"
+      path: "net"
+      caps: [.Clock, .Net, .Random]
+    }
+    LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

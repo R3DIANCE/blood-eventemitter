@@ -8,6 +8,11 @@ pub struct Link {
     priv turn: u32,
 }
 
+/// The place of the connection in the server. Places are small numbers and used again, which makes
+/// them good for an array.
+@inline
+pub fn Link.index(l: Link) -> u64 { l.at.to_u64() }
+
 @derive(Copy)
 priv enum LinkState {
     Free,

@@ -1,0 +1,258 @@
+/// Tests over real connections on this computer.
+namespace eventemitter.net
+
+@derive(bind.Pack, eventemitter.shared.Contract)
+priv enum Up { Count(u32), Add { a: u32, b: u32 } }
+
+@derive(bind.Pack, eventemitter.shared.Contract)
+priv enum Down { Echo(u32), Sum(u32) }
+
+@derive(bind.Pack, eventemitter.shared.Contract)
+priv enum Other { Count(u64) }
+
+priv fn limits() -> eventemitter.shared.Limits { eventemitter.shared.Limits { silence: 2000, packet: 1024 } }
+
+priv fn server_of(l: eventemitter.shared.Limits) -> eventemitter.shared.Server<Up, Down> {
+    let secret: Vec<u8> = Vec.filled(32, 5)
+    eventemitter.shared.Server.new(l, secret.view_of())
+}
+
+/// Echoes and adds.
+priv fn answer(mut server: eventemitter.shared.Server<Up, Down>, mut left: Vec<eventemitter.shared.Why>, mut got: Vec<u32>) {
+    while server.next() is .Some(x) {
+        match x {
+            .Event { from, event: .Count(n), .. } => {
+                got.push(n)
+                server.send(.One(from), .Echo(n))
+            },
+            .Event { event: .Add { a, b }, ask: .Some(ask), .. } => { let _ = server.reply(ask, .Sum(a + b)) },
+            .Left { why, .. } => left.push(why),
+            _ => (),
+        }
+    }
+}
+
+priv fn quick(to: std.sys.SocketAddr) -> Guest { Guest.with(to, eventemitter.shared.Backoff.new(5, 40, 1)) }
+
+/// Ends every connection of a loop at once, as a cable that is pulled out does.
+priv fn cut(mut l: net.Loop) {
+    l.with { mut c => {
+        for i in 0..c.places() {
+            if c.id_at(i) is .Some(id) { c.abort_to(id) }
+        }
+    } }
+}
+
+test "nothing is lost, doubled or out of order when connections break" {
+    provide { net.System } { part_1()? }
+}
+
+priv fn part_1() needs { net.System } fails { net.Error } {
+    let sl = net.Loop.open(config(limits()))?
+    defer { sl.close() }
+    let cl = net.Loop.open(config(limits()))?
+    defer { cl.close() }
+    let to = std.sys.SocketAddr.localhost(sl.listen(std.sys.SocketAddr.localhost(0))?)
+    let server = server_of(limits())
+    let host = Host.new()
+    let client: eventemitter.shared.Client<Up, Down> = eventemitter.shared.Client.new(limits())
+    // Without a fresh start after each success, the waits would soon be longer than the test.
+    let guest = Guest.with(to, eventemitter.shared.Backoff.new(10, 60_000, 1))
+    let got: Vec<u32> = []
+    let left: Vec<eventemitter.shared.Why> = []
+    let back: Vec<u32> = []
+    let sent: u32 = 0
+    let opened: u64 = 0
+    let sum: u32 = 0
+    let stop = now() + 20_000
+    while (back.len() < 500 || sum == 0) && now() < stop {
+        if sent < 500 && client.is_open() {
+            client.send(.Count(sent))
+            sent += 1
+            if sent == 250 { client.ask(.Add { a: 20, b: 22 }, now(), 10_000) }
+            if sent % 40 == 0 { cut(mut cl) }
+            if sent % 130 == 0 { cut(mut sl) }
+        }
+        guest.turn(mut cl, mut client, 0)?
+        host.turn(mut sl, mut server, 0)?
+        answer(mut server, mut left, mut got)
+        while client.next() is .Some(x) {
+            match x {
+                .Opened { .. } => opened += 1,
+                .Event { event: .Echo(n), .. } => back.push(n),
+                .Reply { event: .Sum(n), .. } => sum = n,
+                _ => (),
+            }
+        }
+    }
+    assert left == []
+    assert back.len() == 500
+    assert sum == 42
+    assert opened > 12
+    assert server.len() == 1
+    let all: Vec<u32> = Vec.from_fn(500, |i| i.to_u32())
+    assert got == all && back == all
+
+    client.leave()
+    while (left.len() == 0 || sl.stats().open > 0 || cl.stats().open > 0) && now() < stop {
+        guest.turn(mut cl, mut client, 1)?
+        host.turn(mut sl, mut server, 1)?
+        answer(mut server, mut left, mut got)
+    }
+    assert left == [.Ended] && sl.stats().open == 0 && cl.stats().open == 0 && !guest.is_up()
+}
+
+test "two clients in one loop, one after the other on a server for two" {
+    provide { net.System } { part_9()? }
+}
+
+priv fn part_9() needs { net.System } fails { net.Error } {
+    let small = eventemitter.shared.Limits { silence: 20_000, packet: 1024, clients: 2, keep: 60 }
+    let sl = net.Loop.open(config(small))?
+    defer { sl.close() }
+    let cl = net.Loop.open(config(small))?
+    defer { cl.close() }
+    let to = std.sys.SocketAddr.localhost(sl.listen(std.sys.SocketAddr.localhost(0))?)
+    let server = server_of(small)
+    let host = Host.new()
+    let got: Vec<u32> = []
+    let left: Vec<eventemitter.shared.Why> = []
+    // The server has room for four connections, so it must let go of those that are over.
+    for round in 0u32..6 {
+        let one: eventemitter.shared.Client<Up, Down> = eventemitter.shared.Client.new(small)
+        let two: eventemitter.shared.Client<Up, Down> = eventemitter.shared.Client.new(small)
+        let a = quick(to)
+        let b = quick(to)
+        one.send(.Count(round * 2))
+        two.send(.Count(round * 2 + 1))
+        let back: Vec<u32> = []
+        let stop = now() + 5000
+        while back.len() < 2 && now() < stop {
+            let time = now()
+            cl.with { mut c => {
+                a.flush(mut one, mut c, time)?
+                b.flush(mut two, mut c, time)?
+            } }?
+            cl.turn(1) { mut c, event, bytes => {
+                a.event(mut one, mut c, event, bytes, now())
+                b.event(mut two, mut c, event, bytes, now())
+            } }?
+            host.turn(mut sl, mut server, 1)?
+            answer(mut server, mut left, mut got)
+            while one.next() is .Some(x) { if x is .Event { event: .Echo(n), .. } { back.push(n); assert n == round * 2 } }
+            while two.next() is .Some(x) { if x is .Event { event: .Echo(n), .. } { back.push(n); assert n == round * 2 + 1 } }
+        }
+        assert back.len() == 2
+        // Both are gone without a word, and the server notices.
+        cut(mut cl)
+        while server.len() > 0 && now() < stop {
+            host.turn(mut sl, mut server, 1)?
+            cl.turn(0) { _, _, _ => () }?
+            answer(mut server, mut left, mut got)
+        }
+        assert left.len() == round.to_u64() * 2 + 2
+    }
+    for why in left { assert why == .Gone }
+}
+
+/// A port that nobody listens on.
+priv fn free_port() -> u16 needs { net.System } fails { net.Error } {
+    let l = net.Loop.open(config(limits()))?
+    defer { l.close() }
+    l.listen(std.sys.SocketAddr.localhost(0))?
+}
+
+test "a client waits for a server that is not there yet" {
+    provide { net.System } { part_2()? }
+}
+
+priv fn part_2() needs { net.System } fails { net.Error } {
+    let port = free_port()?
+    let cl = net.Loop.open(config(limits()))?
+    defer { cl.close() }
+    let client: eventemitter.shared.Client<Up, Down> = eventemitter.shared.Client.new(limits())
+    client.send(.Count(7))
+    let guest = quick(std.sys.SocketAddr.localhost(port))
+    for _ in 0..20 { guest.turn(mut cl, mut client, 5)? }
+    assert !guest.is_up()
+
+    let sl = net.Loop.open(config(limits()))?
+    defer { sl.close() }
+    sl.listen(std.sys.SocketAddr.localhost(port))?
+    let server = server_of(limits())
+    let host = Host.new()
+    let got: Vec<u32> = []
+    let left: Vec<eventemitter.shared.Why> = []
+    let stop = now() + 20_000
+    while got.len() == 0 && now() < stop {
+        guest.turn(mut cl, mut client, 1)?
+        host.turn(mut sl, mut server, 1)?
+        answer(mut server, mut left, mut got)
+    }
+    assert got == [7] && guest.is_up()
+}
+
+test "another contract ends the client, and it does not come back" {
+    provide { net.System } { part_3()? }
+}
+
+priv fn part_3() needs { net.System } fails { net.Error } {
+    let sl = net.Loop.open(config(limits()))?
+    defer { sl.close() }
+    let cl = net.Loop.open(config(limits()))?
+    defer { cl.close() }
+    let to = std.sys.SocketAddr.localhost(sl.listen(std.sys.SocketAddr.localhost(0))?)
+    let server = server_of(limits())
+    let host = Host.new()
+    let client: eventemitter.shared.Client<Other, Down> = eventemitter.shared.Client.new(limits())
+    let guest = quick(to)
+    let why: Option<eventemitter.shared.Why> = .None
+    let stop = now() + 20_000
+    while (why is .None || cl.stats().open > 0) && now() < stop {
+        guest.turn(mut cl, mut client, 1)?
+        host.turn(mut sl, mut server, 1)?
+        while client.next() is .Some(x) { if x is .Left { why: w, .. } { why = .Some(w) } }
+    }
+    assert why == .Some(.OtherContract) && client.is_over()
+    for _ in 0..30 {
+        guest.turn(mut cl, mut client, 2)?
+        host.turn(mut sl, mut server, 0)?
+    }
+    assert cl.stats().open == 0 && sl.stats().open == 0 && server.len() == 0
+}
+
+test "strangers are cut off and disturb nobody" {
+    provide { net.System } { part_4()? }
+}
+
+priv fn part_4() needs { net.System } fails { net.Error } {
+    let sl = net.Loop.open(config(limits()))?
+    defer { sl.close() }
+    let cl = net.Loop.open(net.Config { framing: .Raw })?
+    defer { cl.close() }
+    let port = sl.listen(std.sys.SocketAddr.localhost(0))?
+    let server = server_of(limits())
+    let host = Host.new()
+    // A packet of nonsense, one that claims to be huge, and plain text.
+    let bad: Vec<Vec<u8>> = [[0, 0, 0, 3, 9, 9, 9], [255, 255, 255, 255, 1], b"GET / HTTP/1.1\r\n\r\n".to_vec()]
+    for i in 0..bad.len() { cl.connect(std.sys.SocketAddr.localhost(port), i)? }
+    let closed: u64 = 0
+    let stop = now() + 1500
+    while closed < bad.len() && now() < stop {
+        cl.turn(1) { mut c, event, _ => match event {
+            .Open => { let _ = c.write(bad[c.tag()].view_of()) },
+            .Closed(_) => closed += 1,
+            _ => (),
+        } }?
+        host.turn(mut sl, mut server, 1)?
+        assert server.next() is .None
+    }
+    assert closed == 3 && server.len() == 0 && sl.stats().open == 0
+}
+
+test "the settings of a loop follow the limits" {
+    let c = config(eventemitter.shared.Limits { packet: 1, clients: 5, waiting_bytes: 9_000_000, silence: 90_000 })
+    assert c.max_message == 256 && c.max_connections == 26 && c.max_queued == 18_000_000 && c.idle_ms == 180_000
+    let most = config(eventemitter.shared.Limits { clients: std.u32.MAX, waiting_bytes: std.u32.MAX, silence: std.u32.MAX })
+    assert most.max_connections < 0x3fff_ffff
+}

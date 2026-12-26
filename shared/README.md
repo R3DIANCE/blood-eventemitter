@@ -6,7 +6,7 @@ breaks and comes back. It works over any connection, because it never opens one:
 to send, and you hand it the bytes that arrived.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-eventemitter@v0.2.1 --path shared --name eventemitter.shared
+blood pkg add github:R3DIANCE/blood-eventemitter@v0.3.0 --path shared --name eventemitter.shared
 ```
 
 ```blood
@@ -141,8 +141,9 @@ For UDP set `unreliable: true` and `packet: 1200`: then what got lost is sent ag
 
 `Backoff` says how long to wait before you connect again.
 
-There is no adapter for a certain socket package here, so that you get no permissions you do not
-need. For the same reason `Backoff` is its own and not from Blood's `schedule`, which needs `.Clock`.
+For TCP, [eventemitter.net](../net/README.md) does all of this, with an event loop and connecting again.
+It is a package of its own, so that you get no permissions you do not need here. For the same reason `Backoff` is its own and not from Blood's `schedule`, which needs
+`.Clock`.
 
 ## What is guaranteed
 

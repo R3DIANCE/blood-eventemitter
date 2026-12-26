@@ -1,0 +1,160 @@
+/// `eventemitter.shared` over TCP: [[Host]] for a server and [[Guest]] for a client.
+///
+/// Both use an event loop of the package `net`, and need nothing from it but [[Host.turn]] or
+/// [[Guest.turn]] again and again. If the loop has other connections too, call `event` and `flush`
+/// instead. Nothing is encrypted.
+namespace eventemitter.net
+
+/// Settings for a loop that carries packets under these limits. Both sides need them, for the
+/// length in front of each packet.
+pub fn config(limits: eventemitter.shared.Limits) -> net.Config {
+    let c = net.Config { framing: .Prefix(.U32), max_message: std.num.max(limits.packet, 256) }
+    // The server decides about more connections than clients itself: some of them have come back
+    // before their old connection was found to be broken.
+    c.max_connections = std.num.min(std.num.max(limits.clients, 1), 100_000_000) * 2 + 16
+    c.max_queued = std.num.max(c.max_queued, limits.waiting_bytes.saturating_mul(2))
+    c.idle_ms = std.num.max(c.idle_ms, limits.silence.saturating_mul(2))
+    c
+}
+
+/// Milliseconds since some moment in the past: the `now` of this package.
+pub fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The connections of a server.
+pub struct Host {
+    /// By the place of a connection in the loop.
+    priv links: Vec<Option<eventemitter.shared.Link>>,
+    /// By the place of a link in the server.
+    priv ids: Vec<Option<net.Id>>,
+    priv packet: Vec<u8>,
+}
+
+pub fn Host.new() -> Host { Host { links: [], ids: [], packet: [] } }
+
+/// Sends what `server` has to send, waits up to `wait` milliseconds for packets, and hands them to
+/// `server`. Then take what has happened out of `server.next()`.
+pub fn Host.turn<Up: eventemitter.shared.Contract + bind.Pack, Down: eventemitter.shared.Contract + bind.Pack>(mut h: Host, mut l: net.Loop, mut server: eventemitter.shared.Server<Up, Down>, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, net.Extras } fails { net.Error } {
+    let time = now()
+    server.tick(time)
+    l.with { mut c => h.flush(mut server, mut c, time) }
+    l.turn(wait) { mut c, event, bytes => h.event(mut server, mut c, event, bytes, now()) }?
+}
+
+/// Hands one event of a loop to `server`. For the handler of `net.Loop.turn`, with the events of the
+/// connections that belong to this server.
+pub fn Host.event<Up: eventemitter.shared.Contract + bind.Pack, Down: eventemitter.shared.Contract + bind.Pack>(mut h: Host, mut server: eventemitter.shared.Server<Up, Down>, mut c: net.Conn, event: net.Event, bytes: [u8], now: u64) {
+    let i = c.id().index()
+    match event {
+        .Open => {
+            let Option.Some(link) = server.open(now) else { return c.close() }
+            put_at(mut h.links, i, link)
+            put_at(mut h.ids, link.index(), c.id())
+        },
+        .Message => {
+            if i < h.links.len() && h.links[i] is .Some(link) && !server.receive(link, bytes, now) { c.close() }
+        },
+        .Closed(_) => {
+            if i < h.links.len() && h.links[i] is .Some(link) {
+                server.close(link, now)
+                h.links[i] = .None
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Sends what `server` has to send. For `net.Loop.with`.
+pub fn Host.flush<Up: eventemitter.shared.Contract + bind.Pack, Down: eventemitter.shared.Contract + bind.Pack>(mut h: Host, mut server: eventemitter.shared.Server<Up, Down>, mut c: net.Conn, now: u64) {
+    while server.ready() is .Some(link) {
+        let Option.Some(id) = h.ids[link.index()] else { continue }
+        while true {
+            match server.write(link, now, mut h.packet) {
+                .Send => if !hand_over(mut c, id, h.packet.view_of()) { break },
+                .Wait => break,
+                .Close => {
+                    c.close_to(id)
+                    break
+                },
+            }
+        }
+    }
+}
+
+/// The connection of a client, and the next one if it breaks.
+pub struct Guest {
+    priv to: std.sys.SocketAddr,
+    priv id: Option<net.Id>,
+    /// Whether the connection stands.
+    priv up: bool,
+    priv backoff: eventemitter.shared.Backoff,
+    priv packet: Vec<u8>,
+}
+
+/// For a client of the server at `to`. After a connection broke or could not be made, the next try
+/// comes after a quarter of a second, then after twice as long each time, up to 15 seconds.
+pub fn Guest.new(to: std.sys.SocketAddr) -> Guest needs { std.sys.Clock } {
+    Guest.with(to, eventemitter.shared.Backoff.new(250, 15_000, std.sys.Clock.now()))
+}
+
+/// The same with waits of your own.
+pub fn Guest.with(to: std.sys.SocketAddr, backoff: eventemitter.shared.Backoff) -> Guest {
+    Guest { to, id: .None, up: false, backoff, packet: [] }
+}
+
+/// Connects if there is no connection, sends what `client` has to send, waits up to `wait`
+/// milliseconds for packets, and hands them to `client`. Then take what has happened out of
+/// `client.next()`.
+pub fn Guest.turn<Up: eventemitter.shared.Contract + bind.Pack, Down: eventemitter.shared.Contract + bind.Pack>(mut g: Guest, mut l: net.Loop, mut client: eventemitter.shared.Client<Up, Down>, wait: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, net.Extras } fails { net.Error } {
+    let time = now()
+    l.with { mut c => g.flush(mut client, mut c, time)? }?
+    l.turn(wait) { mut c, event, bytes => g.event(mut client, mut c, event, bytes, now()) }?
+}
+
+/// Hands one event of a loop to `client`, if it is about its connection. For the handler of
+/// `net.Loop.turn`.
+pub fn Guest.event<Up: eventemitter.shared.Contract + bind.Pack, Down: eventemitter.shared.Contract + bind.Pack>(mut g: Guest, mut client: eventemitter.shared.Client<Up, Down>, mut c: net.Conn, event: net.Event, bytes: [u8], now: u64) {
+    if g.id != .Some(c.id()) { return }
+    match event {
+        .Open => {
+            g.up = true
+            client.open(now)
+        },
+        .Message => { if !client.receive(bytes, now) { c.close() } },
+        .Closed(_) => {
+            if g.up { client.close(now) }
+            g.up = false
+            g.id = if client.is_over() { .None } else { try { .Some(c.connect_in(g.backoff.next().to_u64(), g.to, 0)?) } catch { _ => .None } }
+        },
+        _ => (),
+    }
+}
+
+/// Connects if there is no connection, and sends what `client` has to send. For `net.Loop.with`.
+pub fn Guest.flush<Up: eventemitter.shared.Contract + bind.Pack, Down: eventemitter.shared.Contract + bind.Pack>(mut g: Guest, mut client: eventemitter.shared.Client<Up, Down>, mut c: net.Conn, now: u64) fails { net.Error } {
+    let Option.Some(id) = g.id else {
+        if !client.is_over() { g.id = .Some(c.connect(g.to, 0)?) }
+        return
+    }
+    if !g.up { return }
+    if client.is_open() { g.backoff.reset() }
+    let alive = client.tick(now)
+    while client.write(now, mut g.packet) == .Send && hand_over(mut c, id, g.packet.view_of()) {}
+    if !alive || client.is_over() { c.close_to(id) }
+}
+
+/// Whether the connection stands. Whether the server has let the client in is `client.is_open()`.
+pub fn Guest.is_up(g: Guest) -> bool { g.up }
+
+/// Queues a packet. What a peer is slow to take stays within `Limits`, because the peer has to
+/// confirm it. If the loop does not take it, the connection ends, and the packet comes again in the
+/// next one.
+priv fn hand_over(mut c: net.Conn, id: net.Id, packet: [u8]) -> bool {
+    let sent = try { c.send_to(id, packet)? } catch { _ => .Refused }
+    if sent == .Refused { c.abort_to(id) }
+    sent != .Refused
+}
+
+priv fn put_at<T: std.Copy>(mut v: Vec<Option<T>>, i: u64, x: T) {
+    while v.len() <= i { v.push(.None) }
+    v[i] = .Some(x)
+}

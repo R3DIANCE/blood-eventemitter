@@ -32,12 +32,17 @@ jobs:
       - name: Check projects that add this commit, and run the program of each README in them
         if: github.event_name == 'push'
         run: |
-          for part in eventemitter shared; do
-            name=eventemitter; [ $part = shared ] && name=eventemitter.shared
+          for part in eventemitter shared net; do
+            name=eventemitter; caps=
+            if [ $part != eventemitter ]; then name=eventemitter.$part; fi
             mkdir "$RUNNER_TEMP/$part" && cd "$RUNNER_TEMP/$part"
             printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "%s"\n}\n' "$BLOOD" > package.blood
             printf 'namespace app\nfn main() {}\n' > main.blood
-            blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path $part --name $name
+            if [ $part = net ]; then
+              caps=--caps=Clock,Net,Random
+              blood pkg add github:R3DIANCE/blood-net@v0.1.1 --path net $caps
+            fi
+            blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path $part --name $name $caps
             grep -q "$GITHUB_SHA" package.blood
             sh "$GITHUB_WORKSPACE/tools/readme.sh" "$GITHUB_WORKSPACE/$part/README.md"
             blood check

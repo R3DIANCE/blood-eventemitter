@@ -1,0 +1,15 @@
+/// Events between client and server over TCP: carries `eventemitter.shared` with `net`, and connects
+/// again when a connection breaks.
+Package {
+    name: "eventemitter.net"
+    version: "0.3.0"
+    caps: [.Clock, .Net, .Random]
+    batches: [
+        Batch { name: "net", include: ["net/*.blood"], exclude: ["net/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["net/*_tests.blood"] }
+    ]
+    deps: [
+        Dep { name: "eventemitter.shared" }
+        Dep { name: "net", source: .Git { url: "https://github.com/R3DIANCE/blood-net.git", tag: "v0.1.1", path: "net" }, caps: [.Clock, .Net, .Random] }
+    ]
+}
